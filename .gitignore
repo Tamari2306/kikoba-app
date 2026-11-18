@@ -45,4 +45,4 @@ dist/
 *.egg-info/
 
 # Logs
-*.log
+*.log.env.dev
