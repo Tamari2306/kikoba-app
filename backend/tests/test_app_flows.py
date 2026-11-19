@@ -1,0 +1,67 @@
+"""
+The exact requests the Loopay leader screens send (loopay/src/api/actions.ts), end to end
+against loopay-dev. If the app or the server changes shape, this breaks first.
+"""
+
+
+def post(client, headers, path, body, key):
+    return client.post(path, json=body, headers={**headers, "Idempotency-Key": key})
+
+
+def test_contribution_with_transaction_date_only(client, asha, sql):
+    r = post(client, asha, "/api/contributions", {"member_id": 4, "type": "hisa", "amount": 25000, "transaction_date": "2026-11-18"}, "flow-c1")
+    assert r.status_code == 200 and r.get_json()["status"] == "success"
+    row = sql("SELECT date, transaction_date FROM contributions WHERE member_id = 4 AND amount = 25000 ORDER BY id DESC LIMIT 1")[0]
+    assert row["transaction_date"] == "2026-11-18"
+    assert row["date"]  # server fills the entry date
+
+
+def test_repayment(client, asha, sql):
+    loan = sql("SELECT id FROM loans WHERE group_id = 1 AND status <> 'Cleared' ORDER BY id LIMIT 1")[0]["id"]
+    r = post(client, asha, "/api/rejesho", {"loan_id": loan, "amount": 10000}, "flow-r1")
+    assert r.status_code == 200 and r.get_json() == {"status": "success"}
+
+
+def test_loan_preview_then_create_match(client, asha):
+    preview = client.post("/api/loans/preview", json={"principal": 300000}, headers=asha)
+    assert preview.status_code == 200
+    terms = preview.get_json()
+    assert {"start_date", "principal", "interest", "net_amount", "months", "monthly_rejesho", "due_date", "warning"} <= set(terms)
+    created = post(client, asha, "/api/loans", {"member_id": 5, "principal": 300000}, "flow-l1").get_json()
+    assert created["status"] == "success"
+    for k in ("principal", "interest", "net_amount", "months", "due_date"):
+        assert created[k] == terms[k], k
+
+
+def test_penalty_pay_freeze_forgive(client, asha, sql):
+    p = sql("SELECT id FROM penalties WHERE group_id = 1 AND type = 'manual' AND COALESCE(amount_paid,0) = 0 AND COALESCE(is_frozen,0) = 0 ORDER BY id LIMIT 1")[0]["id"]
+    r = post(client, asha, f"/api/record_penalty_payment/{p}", {"amount": 1000}, "flow-p1")
+    assert r.status_code == 200 and "message" in r.get_json()
+    r = post(client, asha, f"/api/penalties/{p}/freeze", {"freeze": True, "reason": "Mgonjwa"}, "flow-p2")
+    assert r.status_code == 200 and r.get_json()["status"] == "success"
+    r = post(client, asha, f"/api/penalties/{p}/freeze", {"freeze": False, "reason": ""}, "flow-p3")
+    assert r.status_code == 200
+    r = post(client, asha, f"/api/penalties/{p}/forgive-amount", {"forgiven_amount": 500, "reason": "Uamuzi wa kikao"}, "flow-p4")
+    assert r.status_code == 200 and r.get_json()["status"] == "success"
+
+
+def test_expense_then_void(client, asha):
+    body = {"category": "meeting", "amount": 12000, "paid_to": "Mama Neema", "description": "Chai ya kikao cha mwezi", "spent_on": "2026-11-18"}
+    r = post(client, asha, "/api/expenses", body, "flow-e1")
+    assert r.status_code == 200
+    eid = r.get_json()["id"]
+    r = post(client, asha, f"/api/expenses/{eid}/void", {"reason": "Imerekodiwa mara mbili"}, "flow-e2")
+    assert r.status_code == 200 and r.get_json() == {"status": "success"}
+    listed = client.get("/api/expenses", headers=asha).get_json()["expenses"]
+    row = next(x for x in listed if x["source"] == "expense" and x["id"] == eid)
+    assert row["voided"] is True and row["void_reason"] == "Imerekodiwa mara mbili"
+
+
+def test_member_is_refused_every_leader_action(client, neema):
+    for path, body in [
+        ("/api/contributions", {"member_id": 3, "type": "hisa", "amount": 1, "transaction_date": "2026-11-18"}),
+        ("/api/rejesho", {"loan_id": 1, "amount": 1}),
+        ("/api/loans", {"member_id": 3, "principal": 1000}),
+        ("/api/expenses", {"category": "other", "amount": 1, "paid_to": "x", "description": "xxxxx"}),
+    ]:
+        assert post(client, neema, path, body, f"m-{path}").status_code == 403, path
