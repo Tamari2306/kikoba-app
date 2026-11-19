@@ -65,3 +65,24 @@ def test_member_is_refused_every_leader_action(client, neema):
         ("/api/expenses", {"category": "other", "amount": 1, "paid_to": "x", "description": "xxxxx"}),
     ]:
         assert post(client, neema, path, body, f"m-{path}").status_code == 403, path
+
+
+def test_add_manual_penalty(client, asha, sql):
+    q = "SELECT count(*) AS n FROM penalties WHERE member_id = 4 AND type = 'manual' AND amount = 2500"
+    before = sql(q)[0]["n"]
+    h = "flow-pen-add-1"
+    body = {"member_id": 4, "type": "manual", "amount": 2500, "description": "Alichelewa kikao"}
+    assert post(client, asha, "/api/penalties", body, h).status_code == 200
+    assert post(client, asha, "/api/penalties", body, h).headers.get("Idempotent-Replayed") == "true"
+    assert sql(q)[0]["n"] == before + 1
+
+
+def test_record_money_check_once(client, asha, sql):
+    q = "SELECT count(*) AS n FROM balance_checks WHERE group_id = 1 AND statement_ref = 'APP-TEST-1'"
+    before = sql(q)[0]["n"]
+    body = {"actual_balance": 250000, "as_of": "2026-11-18", "statement_ref": "APP-TEST-1", "note": "Kutoka kwenye app"}
+    r1 = post(client, asha, "/api/reconciliation/check", body, "flow-check-1")
+    r2 = post(client, asha, "/api/reconciliation/check", body, "flow-check-1")
+    assert r1.status_code == 200 and r1.get_json()["check"]["status"] in ("matched", "short", "over")
+    assert r2.headers.get("Idempotent-Replayed") == "true"
+    assert sql(q)[0]["n"] == before + 1

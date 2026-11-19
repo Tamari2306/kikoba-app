@@ -5831,6 +5831,7 @@ def reconciliation_summary():
  
 @app.route('/api/reconciliation/check', methods=['POST'])
 @require_treasurer_or_above
+@idempotent
 def reconciliation_record():
     """
     Record the real M-Koba balance. The app computes what the balance SHOULD
