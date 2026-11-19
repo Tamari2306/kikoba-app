@@ -6080,7 +6080,7 @@ def expenses_list():
     items = []
     for r in cur.fetchall():
         items.append({
-            "id": r['id'], "source": "expense", "date": r['spent_on'],
+            "id": r['id'], "source": "expense", "date": str(r['spent_on'])[:10] if r['spent_on'] else None,  # DATE on live, TEXT in code: always YYYY-MM-DD
             "category": r['category'], "category_label": _EXPENSE_CATEGORIES.get(r['category'], r['category']),
             "amount": _n(r['amount']), "paid_to": r['paid_to'], "description": r['description'],
             "approval": r['approval'], "receipt_ref": r['receipt_ref'],
