@@ -63,6 +63,13 @@ def get_mail():
 # Initialize database teardown
 init_db_app(app)
 
+# ── Loopay mobile app (additive): Bearer auth, /api/me, devices, app-config, account delete ──
+from mobile_auth import init_mobile_auth
+from mobile_routes import init_mobile_routes
+from idempotency import idempotent
+init_mobile_auth(app)
+init_mobile_routes(app)
+
 # Create upload folder
 UPLOAD_FOLDER = app.config['UPLOAD_FOLDER']
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
@@ -1505,6 +1512,7 @@ def constitution_status():
 
 @app.route('/api/jamii_deduction', methods=['POST'])
 @require_admin
+@idempotent
 def record_jamii_deduction():
     db = get_db()
     group_id = get_current_group_id()
@@ -1771,7 +1779,7 @@ def mark_subscription_paid():
     """Owner manually marks a subscription as paid."""
     # Simple owner token check — replace with proper owner auth in Stage 4
     owner_token = request.headers.get("X-Owner-Token")
-    if owner_token != os.environ.get("OWNER_TOKEN", ""):
+    if not os.environ.get("OWNER_TOKEN") or owner_token != os.environ.get("OWNER_TOKEN"):
         return jsonify({"error": "Unauthorized"}), 403
 
     data             = request.get_json()
@@ -1832,7 +1840,7 @@ def mark_subscription_paid():
 def toggle_group_free():
     """Owner manually marks a group as free (no billing)."""
     owner_token = request.headers.get("X-Owner-Token")
-    if owner_token != os.environ.get("OWNER_TOKEN", ""):
+    if not os.environ.get("OWNER_TOKEN") or owner_token != os.environ.get("OWNER_TOKEN"):
         return jsonify({"error": "Unauthorized"}), 403
 
     data     = request.get_json()
@@ -1866,7 +1874,7 @@ def toggle_group_free():
 def generate_bill():
     """Generate month-end bill for a group (or all groups)."""
     owner_token = request.headers.get("X-Owner-Token")
-    if owner_token != os.environ.get("OWNER_TOKEN", ""):
+    if not os.environ.get("OWNER_TOKEN") or owner_token != os.environ.get("OWNER_TOKEN"):
         return jsonify({"error": "Unauthorized"}), 403
 
     data     = request.get_json()
@@ -1962,7 +1970,8 @@ def require_owner(f):
             request.cookies.get("owner-token") or
             request.args.get("owner_token")
         )
-        if token != os.environ.get("OWNER_TOKEN", ""):
+        expected = os.environ.get("OWNER_TOKEN", "")
+        if not expected or token != expected:
             if request.path.startswith("/api/owner"):
                 return jsonify({"error": "Unauthorized"}), 403
             return render_template("owner_login.html", error=None)
@@ -2257,17 +2266,8 @@ def set_session():
         return jsonify({"error": "token required"}), 400
 
     # Verify JWT
-    if SUPABASE_AUTH_ENABLED:
-        payload = verify_supabase_jwt(token)
-    else:
-        # Fallback: decode without verification
-        try:
-            import base64, json as _json
-            parts   = token.split('.')
-            padded  = parts[1] + '=' * (4 - len(parts[1]) % 4)
-            payload = _json.loads(base64.urlsafe_b64decode(padded))
-        except Exception:
-            return jsonify({"error": "Invalid token"}), 401
+    # Strict verification only (signature, expiry, audience). Never decode unverified.
+    payload = verify_supabase_jwt(token) if SUPABASE_AUTH_ENABLED else None
 
     if not payload:
         return jsonify({"error": "Invalid or expired token"}), 401
@@ -3700,6 +3700,7 @@ def get_contributions():
 
 @app.route('/api/contributions', methods=['POST'])
 @require_treasurer_or_above
+@idempotent
 def add_contribution():
     db = get_db()
     group_id = get_current_group_id()
@@ -3987,6 +3988,7 @@ def preview_loan():
 
 @app.route('/api/loans', methods=['POST'])
 @require_treasurer_or_above
+@idempotent
 def add_loan():
     db = get_db()
     group_id = get_current_group_id()
@@ -4459,6 +4461,7 @@ def repayments_page():
 
 @app.route('/api/rejesho', methods=['POST'])
 @require_treasurer_or_above
+@idempotent
 def add_rejesho():
     db = get_db()
     group_id = get_current_group_id()
@@ -4649,6 +4652,7 @@ def get_penalties():
 
 @app.route('/api/penalties', methods=['POST'])
 @require_treasurer_or_above
+@idempotent
 def add_penalty():
     db = get_db()
     group_id = get_current_group_id()
@@ -4693,6 +4697,7 @@ def add_penalty():
 
 @app.route('/api/record_penalty_payment/<int:penalty_id>', methods=['POST'])
 @require_treasurer_or_above
+@idempotent
 def record_penalty_payment(penalty_id):
     db = get_db()
     group_id = get_current_group_id()
@@ -6126,6 +6131,7 @@ def expenses_list():
  
 @app.route('/api/expenses', methods=['POST'])
 @require_treasurer_or_above
+@idempotent
 def expenses_add():
     """
     Record money that left the account (not a loan).

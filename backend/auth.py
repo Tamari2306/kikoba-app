@@ -17,82 +17,12 @@ SUPABASE_SECRET = os.environ.get("SUPABASE_JWT_SECRET", "")  # Settings → API 
 
 def verify_supabase_jwt(token: str) -> Optional[dict]:
     """
-    Verify a Supabase JWT and return the decoded payload.
-    Handles both HS256 (older projects) and RS256 (newer projects).
-    Falls back to unverified decode if secret not configured.
+    Verify a Supabase JWT and return the decoded payload, or None.
+    STRICT: signature (JWKS for ES256/RS256, SUPABASE_JWT_SECRET for HS256),
+    expiry and audience are all checked. There is no unverified fallback.
     """
-    # First try: decode header to see which algorithm is used
-    try:
-        header = pyjwt.get_unverified_header(token)
-        alg    = header.get("alg", "HS256")
-    except Exception:
-        return None
-
-    # RS256: fetch Supabase JWKS and verify
-    if alg == "RS256":
-        try:
-            import requests as req
-            jwks_url  = f"{SUPABASE_URL}/auth/v1/.well-known/jwks.json"
-            jwks_resp = req.get(jwks_url, timeout=5)
-            if jwks_resp.status_code != 200:
-                # Fall back to unverified if we can't reach JWKS
-                payload = pyjwt.decode(token, options={"verify_signature": False})
-                return payload
-
-            jwks    = jwks_resp.json()
-            kid     = header.get("kid")
-            # Find matching key
-            pub_key = None
-            for key_data in jwks.get("keys", []):
-                if key_data.get("kid") == kid or not kid:
-                    import json
-                    from jwt.algorithms import RSAAlgorithm
-                    pub_key = RSAAlgorithm.from_jwk(json.dumps(key_data))
-                    break
-
-            if pub_key is None:
-                # No matching key — decode unverified as fallback
-                payload = pyjwt.decode(token, options={"verify_signature": False})
-                return payload
-
-            payload = pyjwt.decode(
-                token, pub_key,
-                algorithms=["RS256"],
-                options={"verify_aud": False}
-            )
-            return payload
-        except pyjwt.ExpiredSignatureError:
-            return None
-        except Exception as e:
-            print(f"RS256 JWT verify error: {e}")
-            # Last resort: unverified decode (still validates structure)
-            try:
-                payload = pyjwt.decode(token, options={"verify_signature": False})
-                return payload
-            except Exception:
-                return None
-
-    # HS256: use secret
-    if SUPABASE_SECRET:
-        try:
-            payload = pyjwt.decode(
-                token,
-                SUPABASE_SECRET,
-                algorithms=["HS256"],
-                options={"verify_aud": False}
-            )
-            return payload
-        except pyjwt.ExpiredSignatureError:
-            return None
-        except pyjwt.InvalidTokenError:
-            pass
-
-    # Fallback: decode without verification (validates structure only)
-    try:
-        payload = pyjwt.decode(token, options={"verify_signature": False})
-        return payload
-    except Exception:
-        return None
+    from jwt_verify import verify_or_none
+    return verify_or_none(token)
 
 
 def get_token_from_request() -> Optional[str]:

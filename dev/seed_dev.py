@@ -128,6 +128,11 @@ def wipe(cur):
                  penalties, rejesho, loans, contributions, loan_rules, settings, members, groups
         RESTART IDENTITY CASCADE
     """)
+    # Stage 2 tables (exist once dev/sql/002_mobile_tables.sql is applied)
+    for t in ("idempotency_keys", "device_tokens"):
+        cur.execute("SELECT to_regclass(%s)", (f"public.{t}",))
+        if cur.fetchone()[0]:
+            cur.execute(f"TRUNCATE {t} RESTART IDENTITY")
 
 
 def insert_group(cur, spec):

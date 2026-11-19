@@ -45,4 +45,8 @@ dist/
 *.egg-info/
 
 # Logs
-*.log.env.dev
+*.log
+
+# Local dev secrets (never commit)
+.env.dev
+**/.env.dev
