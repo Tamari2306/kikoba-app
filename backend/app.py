@@ -3392,7 +3392,14 @@ def get_member_details(member_id):
         rejesho_rows = cursor.fetchall()
         rejesho_history = [{"amount": float(r['amount']), "date": r['date']} for r in rejesho_rows]
 
+        # Additive (mobile): installment schedule using the same slot rules as the penalties.
+        from loan_schedule import schedule as _loan_schedule
+        _items, _next = _loan_schedule(loan['principal'], loan['months'], loan['due_date'], repaid,
+                                       today=datetime.now().date()) if loan['status'] not in ('Cleared', 'Forgiven') else ([], None)
+
         loan_details.append({
+            "next_installment": _next,
+            "schedule": _items,
             "id": loan['id'],
             "principal": loan['principal'],
             "interest": loan['interest'],
@@ -3881,6 +3888,7 @@ def get_loans():
 
         result.append({
             "loan_id": l["id"],
+            "member_id": l["member_id"],  # additive (mobile)
             "member_name": l["member_name"],
             "principal": l["principal"],
             "interest": l["interest"],

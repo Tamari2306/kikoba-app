@@ -86,3 +86,17 @@ def test_record_money_check_once(client, asha, sql):
     assert r1.status_code == 200 and r1.get_json()["check"]["status"] in ("matched", "short", "over")
     assert r2.headers.get("Idempotent-Replayed") == "true"
     assert sql(q)[0]["n"] == before + 1
+
+
+def test_member_details_has_next_installment(client, neema):
+    d = client.get("/api/member/me", headers=neema).get_json()
+    open_loans = [l for l in d["loans"] if l["status"] not in ("Cleared", "Forgiven")]
+    assert open_loans, "seed gives Neema an active loan"
+    nxt = open_loans[0]["next_installment"]
+    assert set(nxt) == {"number", "due_date", "amount_due", "overdue"}
+    assert len(open_loans[0]["schedule"]) == open_loans[0]["months"]
+
+
+def test_loans_list_has_member_id(client, neema):
+    rows = client.get("/api/loans", headers=neema).get_json()
+    assert rows and all(isinstance(r["member_id"], int) for r in rows)
