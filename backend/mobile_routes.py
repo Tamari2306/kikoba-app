@@ -5,11 +5,12 @@ mobile_routes.py: new endpoints for the Loopay app (all additive).
   POST /api/devices/unregister  {token}             Bearer required
   GET  /api/app-config                              public
   POST /api/account/delete      {confirm: "DELETE"} Bearer required
+  GET  /api/profits/summary                         admin; respects the group's profits lock
 """
 import os
 import re
 
-from flask import g, jsonify, request
+from flask import current_app, g, jsonify, request, session
 
 from db import get_cursor, get_db
 
@@ -144,3 +145,29 @@ def init_mobile_routes(app):
             return _error(500, "SERVER", "Could not delete the account. Nothing was changed.")
         cur.close()
         return jsonify({"status": "success"})
+
+
+def init_profit_routes(app):
+
+    @app.route("/api/profits/summary", methods=["GET"])
+    def profits_summary():
+        """
+        Same numbers as POST /api/profits (the web Profits page), but only when the group's
+        profit report is unlocked (groups.profits_unlocked), exactly like /profits-page.
+        Admin only (same as the web page). Read-only.
+        """
+        if not session.get("role"):
+            return _error(401, "UNAUTHENTICATED", "Authentication required")
+        if session.get("role") != "admin":
+            return _error(403, "FORBIDDEN", "Admin access required")
+        group_id = session.get("group_id")
+        if not group_id:
+            return _error(400, "NO_GROUP", "No group selected")
+        cur = get_cursor(get_db())
+        cur.execute("SELECT profits_unlocked FROM groups WHERE id = %s", (group_id,))
+        row = cur.fetchone()
+        cur.close()
+        if not (row and row.get("profits_unlocked")):
+            return _error(403, "PROFITS_LOCKED", "The profit report is not unlocked for this group")
+        # Reuse the existing calculation untouched.
+        return current_app.view_functions["calculate_profits"]()

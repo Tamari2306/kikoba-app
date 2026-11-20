@@ -65,10 +65,11 @@ init_db_app(app)
 
 # ── Loopay mobile app (additive): Bearer auth, /api/me, devices, app-config, account delete ──
 from mobile_auth import init_mobile_auth
-from mobile_routes import init_mobile_routes
+from mobile_routes import init_mobile_routes, init_profit_routes
 from idempotency import idempotent
 init_mobile_auth(app)
 init_mobile_routes(app)
+init_profit_routes(app)
 
 # Create upload folder
 UPLOAD_FOLDER = app.config['UPLOAD_FOLDER']

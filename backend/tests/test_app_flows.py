@@ -100,3 +100,31 @@ def test_member_details_has_next_installment(client, neema):
 def test_loans_list_has_member_id(client, neema):
     rows = client.get("/api/loans", headers=neema).get_json()
     assert rows and all(isinstance(r["member_id"], int) for r in rows)
+
+
+def test_profits_summary_respects_lock(client, asha, neema, sql):
+    sql("UPDATE groups SET profits_unlocked = 0 WHERE id = 1")
+    r = client.get("/api/profits/summary", headers=asha)
+    assert r.status_code == 403 and r.get_json()["code"] == "PROFITS_LOCKED"
+    assert client.get("/api/profits/summary", headers=neema).status_code == 403  # members never
+    sql("UPDATE groups SET profits_unlocked = 1 WHERE id = 1")
+    body = client.get("/api/profits/summary", headers=asha).get_json()
+    assert {"net_profit_to_distribute", "total_hisa_units", "profit_per_unit", "breakdown"} <= set(body)
+    assert body["breakdown"] and {"member_name", "profit_share", "total_payout"} <= set(body["breakdown"][0])
+    sql("UPDATE groups SET profits_unlocked = 0 WHERE id = 1")
+
+
+def test_settings_read_and_admin_write(client, asha, neema):
+    s = client.get("/api/settings", headers=asha).get_json()
+    assert s["interest_rate"] and s["loan_tier1_amount"]
+    assert client.get("/api/settings", headers=neema).status_code == 403  # treasurer+ only
+    h = {**asha, "Idempotency-Key": "settings-1"}
+    r = client.post("/api/settings", json={"daily_penalty_amount": "1500"}, headers=h)
+    assert r.status_code == 200
+    assert client.get("/api/settings", headers=asha).get_json()["daily_penalty_amount"] == "1500"
+    client.post("/api/settings", json={"daily_penalty_amount": "1000"}, headers={**asha, "Idempotency-Key": "settings-2"})
+
+
+def test_full_report(client, asha):
+    rows = client.get("/api/reports", headers=asha).get_json()["report"]
+    assert rows and {"member_name", "total_savings", "remaining_loans", "total_penalties", "net_contribution_position"} <= set(rows[0])
