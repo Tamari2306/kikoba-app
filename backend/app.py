@@ -5034,77 +5034,69 @@ def profits_page():
         return render_template('profits_locked.html')
     return render_template('profits.html')
 
+def profit_units_after_debts(hisa_contributed, total_savings, loan_due, penalties_due, unit_price):
+    """
+    Net-savings rule for profit sharing.
+
+    Net Savings = all savings (hisa anzia + hisa + jamii) - loans still due - penalties still due
+    Only Hisa can earn profit, and never more than what is left after debts:
+        qualifying amount = min(hisa contributed, Net Savings)   (never below 0)
+        units             = qualifying amount / unit price
+    So Hisa bought while a loan or penalty is still unpaid earns nothing until the debt is cleared.
+    """
+    net_savings = total_savings - loan_due - penalties_due
+    qualifying = max(min(hisa_contributed, net_savings), 0)
+    units = qualifying / unit_price if unit_price > 0 else 0
+    return {"net_savings": net_savings, "qualifying": qualifying, "units": units}
+
+
 @app.route('/api/profits', methods=['POST'])
 @require_admin
 def calculate_profits():
     db = get_db()
     group_id = get_current_group_id()
-    
+
     if not group_id:
         return jsonify({"error": "No group selected"}), 400
-    
+
     profit_data = get_current_group_profit(db, group_id)
     net_profit = profit_data["net_profit_pool"]
 
-    total_units = get_total_hisa_units(db, group_id)
-    
-    if total_units == 0:
-        return jsonify({
-            "error": "No Hisa units available for profit distribution",
-            "net_profit_to_distribute": 0,
-            "breakdown": [],
-            "leadership_pay_amount": profit_data["leadership_pay_amount"], 
-            "gross_distributable_pool": profit_data["gross_distributable_pool"],
-        })
-    
-    profit_per_unit = net_profit / total_units
-    
-    admin_id = get_group_admin_member_id(db, group_id)
-    
-    # FIX: Use cursor instead of db.execute()
     cursor = get_cursor(db)
     cursor.execute(
-        "SELECT id, name FROM members WHERE group_id = %s AND is_system = 0", 
+        "SELECT id, name FROM members WHERE group_id = %s AND is_system = 0",
         (group_id,)
     )
     members = cursor.fetchall()
-    
-    results = []
 
+    # PASS 1: per member savings, debts, and units AFTER debts
+    rows = []
     for m in members:
         member_id = m['id']
-        
-        # Get HISA units (only Hisa + Jamii count toward units)
+
         hisa_data = get_member_hisa_units(db, member_id, group_id)
-        member_units = hisa_data['units']
-        
-        # Total savings includes Hisa Anzia + Hisa + Jamii (all to be returned)
+        hisa_contributed = hisa_data['total_contributed']
+        unit_price = hisa_data['unit_price']
+
         cursor.execute(
             """
-            SELECT SUM(amount) 
-            FROM contributions 
+            SELECT SUM(amount)
+            FROM contributions
             WHERE member_id = %s AND group_id = %s AND type IN ('hisa anzia', 'hisa', 'jamii')
             """,
             (member_id, group_id)
         )
         total_savings_member = get_single_value(cursor, 0)
-        
-        profit_share = round(member_units * profit_per_unit)
 
-        # Calculate remaining loans
         cursor.execute(
-            """
-            SELECT SUM(principal) 
-            FROM loans 
-            WHERE member_id = %s AND group_id = %s
-            """,
+            "SELECT SUM(principal) FROM loans WHERE member_id = %s AND group_id = %s",
             (member_id, group_id)
         )
         total_principal_taken = get_single_value(cursor, 0)
-        
+
         cursor.execute(
             """
-            SELECT SUM(r.amount) 
+            SELECT SUM(r.amount)
             FROM rejesho r
             JOIN loans l ON r.loan_id = l.id
             WHERE l.member_id = %s AND l.group_id = %s
@@ -5112,27 +5104,55 @@ def calculate_profits():
             (member_id, group_id)
         )
         total_repaid = get_single_value(cursor, 0)
-        
-        remaining_loan_balance = max(total_principal_taken - total_repaid, 0)
 
+        remaining_loan_balance = max(total_principal_taken - total_repaid, 0)
         total_penalties_due = get_total_penalties_due_for_member(member_id, db, group_id)
 
-        total_deductions = remaining_loan_balance + total_penalties_due
-        
-        final_payout = max((total_savings_member + profit_share) - total_deductions, 0)
-
-        results.append({
-            "member_name": m["name"],
-            "hisa_units": round(member_units, 2),
-            "savings": total_savings_member,
-            "profit_share": profit_share,
-            "loan_balance_due": remaining_loan_balance,
-            "penalties_due": total_penalties_due,
-            "total_deductions": total_deductions,
-            "total_payout": final_payout
+        calc = profit_units_after_debts(
+            hisa_contributed, total_savings_member,
+            remaining_loan_balance, total_penalties_due, unit_price
+        )
+        rows.append({
+            "m": m, "hisa_contributed": hisa_contributed, "unit_price": unit_price,
+            "savings": total_savings_member, "loan": remaining_loan_balance,
+            "pen": total_penalties_due, **calc
         })
 
     cursor.close()
+
+    # PASS 2: the pool is shared over the units that survived the debt rule
+    total_units = sum(r["units"] for r in rows)
+
+    if total_units == 0:
+        return jsonify({
+            "error": "No Hisa units available for profit distribution",
+            "net_profit_to_distribute": 0,
+            "breakdown": [],
+            "leadership_pay_amount": profit_data["leadership_pay_amount"],
+            "gross_distributable_pool": profit_data["gross_distributable_pool"],
+        })
+
+    profit_per_unit = net_profit / total_units
+
+    results = []
+    for r in rows:
+        profit_share = round(r["units"] * profit_per_unit)
+        total_deductions = r["loan"] + r["pen"]
+        final_payout = max((r["savings"] + profit_share) - total_deductions, 0)
+        results.append({
+            "member_name": r["m"]["name"],
+            "hisa_contributed": r["hisa_contributed"],
+            "net_savings": r["net_savings"],
+            "hisa_units": round(r["units"], 2),
+            "units_lost_to_debt": round(
+                (r["hisa_contributed"] / r["unit_price"] if r["unit_price"] > 0 else 0) - r["units"], 2),
+            "savings": r["savings"],
+            "profit_share": profit_share,
+            "loan_balance_due": r["loan"],
+            "penalties_due": r["pen"],
+            "total_deductions": total_deductions,
+            "total_payout": final_payout
+        })
 
     return jsonify({
         "total_interest": profit_data["total_interest"],
@@ -5144,6 +5164,7 @@ def calculate_profits():
         "profit_per_unit": round(profit_per_unit, 2),
         "breakdown": results
     })
+
 
 # ==================== REPORTS ====================
 
