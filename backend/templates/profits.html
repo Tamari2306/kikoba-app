@@ -14,7 +14,7 @@
         <li><strong>Total Savings:</strong> Hisa Anzia + Hisa + Jamii. <strong>Net Savings:</strong> Total Savings - Loans - Penalties</li>
         <li><strong>HISA Units:</strong> Only Hisa earns profit, and only up to the Net Savings left after debts (never more than the member's Hisa). Hisa bought while a loan or penalty is unpaid earns nothing until it is cleared.</li>
         <li><strong>Distribution Method:</strong> Net profit divided equally among these HISA units</li>
-        <li><strong>Member Payout:</strong> Savings (Hisa + Jamii) + Profit Share - Loans Due - Penalties Due</li>
+        <li><strong>Member Payout:</strong> Savings (Hisa + Jamii) + Profit Share - Loans Due - Penalties Due. A negative amount (red) means the member still owes the group.</li>
         <li><strong>⚠️ Important:</strong> Jamii is NO LONGER deducted from profits - it's returned to members like regular savings!</li>
     </ul>
 </div>
@@ -118,7 +118,7 @@
                         <th class="text-end border-start">Net Savings</th>
                         <th class="text-end border-start">Hisa Units</th>
                         <th class="text-end text-success">Profit Share</th>
-                        <th class="text-end text-success">Final Payout</th>
+                        <th class="text-end text-success" title="Negative (red) = still owes the group">Final Payout</th>
                     </tr>
                 </thead>
                 <tbody id="breakdownTable"></tbody>
@@ -187,7 +187,7 @@ document.getElementById("calculateBtn").addEventListener("click", async () => {
                 <td class="text-end fw-bold border-start">${formatTZS(m.net_savings)}</td>
                 <td class="text-end border-start">${m.hisa_units.toFixed(2)}${m.units_lost_to_debt > 0 ? ` <small class="text-danger" title="Units not counted because of loans/penalties still owed">(-${m.units_lost_to_debt.toFixed(2)})</small>` : ""}</td>
                 <td class="text-end text-success">${formatTZS(m.profit_share)}</td>
-                <td class="text-end text-success"><strong>${formatTZS(m.total_payout)}</strong></td>
+                <td class="text-end ${m.total_payout < 0 ? 'text-danger' : 'text-success'}"><strong>${formatTZS(m.total_payout)}</strong></td>
             </tr>
         `).join("");
 

@@ -5136,7 +5136,7 @@ def compute_profit_distribution(db, group_id):
     for r in rows:
         profit_share = round(r["units"] * profit_per_unit)
         total_deductions = r["loan"] + r["pen"]
-        final_payout = max((r["savings"] + profit_share) - total_deductions, 0)
+        final_payout = (r["savings"] + profit_share) - total_deductions   # negative = still owes the group
         results.append({
             "member_name": r["m"]["name"],
             "hisa_anzia": r["hisa_anzia"],
@@ -5219,7 +5219,7 @@ def build_profit_pdf(group_name, d, generated_at):
         "Net Savings = Total Savings - Loans - Penalties still owed. "
         "Only Hisa earns profit, and only up to the Net Savings left after debts, so Hisa bought while a loan or "
         "penalty is unpaid earns nothing until the debt is cleared. The net profit is shared equally per Hisa unit. "
-        "Final Payout = Total Savings + Profit Share - Loans - Penalties. "
+        "Final Payout = Total Savings + Profit Share - Loans - Penalties. A negative amount in red is still owed to the group. "
         "<i>(-x.xx)</i> next to units shows units not counted because of debts.", small))
     el.append(Spacer(1, 8))
 
@@ -5241,6 +5241,7 @@ def build_profit_pdf(group_name, d, generated_at):
                  n(tot["d"]), n(tot["ns"]), f'{tot["u"]:,.2f}', n(tot["ps"]), n(tot["fp"])])
 
     last = len(rows) - 1
+    red_rows = [i for i, m in enumerate(d["breakdown"], start=1) if float(m["total_payout"] or 0) < 0]
     table = Table(rows, colWidths=[96] + [60] * 11, repeatRows=1)
     table.setStyle(TableStyle([
         ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#198754')),
@@ -5256,7 +5257,7 @@ def build_profit_pdf(group_name, d, generated_at):
         ('FONTNAME', (0, last), (-1, last), 'Helvetica-Bold'),
         ('BACKGROUND', (0, last), (-1, last), colors.HexColor('#e2efe8')),
         ('FONTNAME', (-1, 1), (-1, last), 'Helvetica-Bold'),
-    ]))
+    ] + [('TEXTCOLOR', (-1, r_), (-1, r_), colors.red) for r_ in red_rows]))
     el.append(table)
     doc.build(el)
     buf.seek(0)
