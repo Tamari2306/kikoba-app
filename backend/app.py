@@ -5049,6 +5049,21 @@ def profit_units_after_debts(hisa_contributed, total_savings, loan_due, penaltie
     units = qualifying / unit_price if unit_price > 0 else 0
     return {"net_savings": net_savings, "qualifying": qualifying, "units": units}
 
+def profit_units_after_debts(hisa_contributed, total_savings, loan_due, penalties_due, unit_price):
+    """
+    Net-savings rule for profit sharing.
+
+    Net Savings = all savings (hisa anzia + hisa + jamii) - loans still due - penalties still due
+    Only Hisa can earn profit, and never more than what is left after debts:
+        qualifying amount = min(hisa contributed, Net Savings)   (never below 0)
+        units             = qualifying amount / unit price
+    So Hisa bought while a loan or penalty is still unpaid earns nothing until the debt is cleared.
+    """
+    net_savings = total_savings - loan_due - penalties_due
+    qualifying = max(min(hisa_contributed, net_savings), 0)
+    units = qualifying / unit_price if unit_price > 0 else 0
+    return {"net_savings": net_savings, "qualifying": qualifying, "units": units}
+
 
 @app.route('/api/profits', methods=['POST'])
 @require_admin
@@ -5080,13 +5095,17 @@ def calculate_profits():
 
         cursor.execute(
             """
-            SELECT SUM(amount)
+            SELECT type, SUM(amount) AS total
             FROM contributions
             WHERE member_id = %s AND group_id = %s AND type IN ('hisa anzia', 'hisa', 'jamii')
+            GROUP BY type
             """,
             (member_id, group_id)
         )
-        total_savings_member = get_single_value(cursor, 0)
+        by_type = {r_["type"]: float(r_["total"] or 0) for r_ in cursor.fetchall()}
+        hisa_anzia_amt = by_type.get("hisa anzia", 0)
+        jamii_amt = by_type.get("jamii", 0)
+        total_savings_member = hisa_anzia_amt + by_type.get("hisa", 0) + jamii_amt
 
         cursor.execute(
             "SELECT SUM(principal) FROM loans WHERE member_id = %s AND group_id = %s",
@@ -5114,7 +5133,8 @@ def calculate_profits():
         )
         rows.append({
             "m": m, "hisa_contributed": hisa_contributed, "unit_price": unit_price,
-            "savings": total_savings_member, "loan": remaining_loan_balance,
+            "savings": total_savings_member, "hisa_anzia": hisa_anzia_amt, "jamii": jamii_amt,
+            "loan": remaining_loan_balance,
             "pen": total_penalties_due, **calc
         })
 
@@ -5141,7 +5161,9 @@ def calculate_profits():
         final_payout = max((r["savings"] + profit_share) - total_deductions, 0)
         results.append({
             "member_name": r["m"]["name"],
+            "hisa_anzia": r["hisa_anzia"],
             "hisa_contributed": r["hisa_contributed"],
+            "jamii": r["jamii"],
             "net_savings": r["net_savings"],
             "hisa_units": round(r["units"], 2),
             "units_lost_to_debt": round(
@@ -5164,6 +5186,7 @@ def calculate_profits():
         "profit_per_unit": round(profit_per_unit, 2),
         "breakdown": results
     })
+
 
 
 # ==================== REPORTS ====================
