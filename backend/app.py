@@ -5048,77 +5048,66 @@ def profits_page():
         return render_template('profits_locked.html')
     return render_template('profits.html')
 
-@app.route('/api/profits', methods=['POST'])
-@require_admin
-def calculate_profits():
-    db = get_db()
-    group_id = get_current_group_id()
-    
-    if not group_id:
-        return jsonify({"error": "No group selected"}), 400
-    
+def profit_units_after_debts(hisa_contributed, total_savings, loan_due, penalties_due, unit_price):
+    """
+    Net-savings rule for profit sharing.
+
+    Net Savings = all savings (hisa anzia + hisa + jamii) - loans still due - penalties still due
+    Only Hisa can earn profit, and never more than what is left after debts:
+        qualifying amount = min(hisa contributed, Net Savings)   (never below 0)
+        units             = qualifying amount / unit price
+    So Hisa bought while a loan or penalty is still unpaid earns nothing until the debt is cleared.
+    """
+    net_savings = total_savings - loan_due - penalties_due
+    qualifying = max(min(hisa_contributed, net_savings), 0)
+    units = qualifying / unit_price if unit_price > 0 else 0
+    return {"net_savings": net_savings, "qualifying": qualifying, "units": units}
+
+
+def compute_profit_distribution(db, group_id):
+    """The whole profit distribution as a plain dict (used by the page and the PDF)."""
     profit_data = get_current_group_profit(db, group_id)
     net_profit = profit_data["net_profit_pool"]
 
-    total_units = get_total_hisa_units(db, group_id)
-    
-    if total_units == 0:
-        return jsonify({
-            "error": "No Hisa units available for profit distribution",
-            "net_profit_to_distribute": 0,
-            "breakdown": [],
-            "leadership_pay_amount": profit_data["leadership_pay_amount"], 
-            "gross_distributable_pool": profit_data["gross_distributable_pool"],
-        })
-    
-    profit_per_unit = net_profit / total_units
-    
-    admin_id = get_group_admin_member_id(db, group_id)
-    
-    # FIX: Use cursor instead of db.execute()
     cursor = get_cursor(db)
     cursor.execute(
-        "SELECT id, name FROM members WHERE group_id = %s AND is_system = 0", 
+        "SELECT id, name FROM members WHERE group_id = %s AND is_system = 0",
         (group_id,)
     )
     members = cursor.fetchall()
-    
-    results = []
 
+    # PASS 1: per member savings, debts, and units AFTER debts
+    rows = []
     for m in members:
         member_id = m['id']
-        
-        # Get HISA units (only Hisa + Jamii count toward units)
+
         hisa_data = get_member_hisa_units(db, member_id, group_id)
-        member_units = hisa_data['units']
-        
-        # Total savings includes Hisa Anzia + Hisa + Jamii (all to be returned)
+        hisa_contributed = hisa_data['total_contributed']
+        unit_price = hisa_data['unit_price']
+
         cursor.execute(
             """
-            SELECT SUM(amount) 
-            FROM contributions 
+            SELECT type, SUM(amount) AS total
+            FROM contributions
             WHERE member_id = %s AND group_id = %s AND type IN ('hisa anzia', 'hisa', 'jamii')
+            GROUP BY type
             """,
             (member_id, group_id)
         )
-        total_savings_member = get_single_value(cursor, 0)
-        
-        profit_share = round(member_units * profit_per_unit)
+        by_type = {r_["type"]: float(r_["total"] or 0) for r_ in cursor.fetchall()}
+        hisa_anzia_amt = by_type.get("hisa anzia", 0)
+        jamii_amt = by_type.get("jamii", 0)
+        total_savings_member = hisa_anzia_amt + by_type.get("hisa", 0) + jamii_amt
 
-        # Calculate remaining loans
         cursor.execute(
-            """
-            SELECT SUM(principal) 
-            FROM loans 
-            WHERE member_id = %s AND group_id = %s
-            """,
+            "SELECT SUM(principal) FROM loans WHERE member_id = %s AND group_id = %s",
             (member_id, group_id)
         )
         total_principal_taken = get_single_value(cursor, 0)
-        
+
         cursor.execute(
             """
-            SELECT SUM(r.amount) 
+            SELECT SUM(r.amount)
             FROM rejesho r
             JOIN loans l ON r.loan_id = l.id
             WHERE l.member_id = %s AND l.group_id = %s
@@ -5126,29 +5115,60 @@ def calculate_profits():
             (member_id, group_id)
         )
         total_repaid = get_single_value(cursor, 0)
-        
-        remaining_loan_balance = max(total_principal_taken - total_repaid, 0)
 
+        remaining_loan_balance = max(total_principal_taken - total_repaid, 0)
         total_penalties_due = get_total_penalties_due_for_member(member_id, db, group_id)
 
-        total_deductions = remaining_loan_balance + total_penalties_due
-        
-        final_payout = max((total_savings_member + profit_share) - total_deductions, 0)
-
-        results.append({
-            "member_name": m["name"],
-            "hisa_units": round(member_units, 2),
-            "savings": total_savings_member,
-            "profit_share": profit_share,
-            "loan_balance_due": remaining_loan_balance,
-            "penalties_due": total_penalties_due,
-            "total_deductions": total_deductions,
-            "total_payout": final_payout
+        calc = profit_units_after_debts(
+            hisa_contributed, total_savings_member,
+            remaining_loan_balance, total_penalties_due, unit_price
+        )
+        rows.append({
+            "m": m, "hisa_contributed": hisa_contributed, "unit_price": unit_price,
+            "savings": total_savings_member, "hisa_anzia": hisa_anzia_amt, "jamii": jamii_amt,
+            "loan": remaining_loan_balance,
+            "pen": total_penalties_due, **calc
         })
 
     cursor.close()
 
-    return jsonify({
+    # PASS 2: the pool is shared over the units that survived the debt rule
+    total_units = sum(r["units"] for r in rows)
+
+    if total_units == 0:
+        return ({
+            "error": "No Hisa units available for profit distribution",
+            "net_profit_to_distribute": 0,
+            "breakdown": [],
+            "leadership_pay_amount": profit_data["leadership_pay_amount"],
+            "gross_distributable_pool": profit_data["gross_distributable_pool"],
+        })
+
+    profit_per_unit = net_profit / total_units
+
+    results = []
+    for r in rows:
+        profit_share = round(r["units"] * profit_per_unit)
+        total_deductions = r["loan"] + r["pen"]
+        final_payout = (r["savings"] + profit_share) - total_deductions   # negative = still owes the group
+        results.append({
+            "member_name": r["m"]["name"],
+            "hisa_anzia": r["hisa_anzia"],
+            "hisa_contributed": r["hisa_contributed"],
+            "jamii": r["jamii"],
+            "net_savings": r["net_savings"],
+            "hisa_units": round(r["units"], 2),
+            "units_lost_to_debt": round(
+                (r["hisa_contributed"] / r["unit_price"] if r["unit_price"] > 0 else 0) - r["units"], 2),
+            "savings": r["savings"],
+            "profit_share": profit_share,
+            "loan_balance_due": r["loan"],
+            "penalties_due": r["pen"],
+            "total_deductions": total_deductions,
+            "total_payout": final_payout
+        })
+
+    return ({
         "total_interest": profit_data["total_interest"],
         "total_penalties": profit_data["total_penalties_imposed"],
         "leadership_pay_amount": profit_data["leadership_pay_amount"],
@@ -5158,6 +5178,132 @@ def calculate_profits():
         "profit_per_unit": round(profit_per_unit, 2),
         "breakdown": results
     })
+
+
+@app.route('/api/profits', methods=['POST'])
+@require_admin
+def calculate_profits():
+    db = get_db()
+    group_id = get_current_group_id()
+
+    if not group_id:
+        return jsonify({"error": "No group selected"}), 400
+
+    return jsonify(compute_profit_distribution(db, group_id))
+
+
+def build_profit_pdf(group_name, d, generated_at):
+    """Profit distribution as a landscape A4 PDF. d = compute_profit_distribution() result."""
+    from io import BytesIO
+    from xml.sax.saxutils import escape as _x
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+
+    def n(v):
+        return f"{float(v or 0):,.0f}"
+
+    styles = getSampleStyleSheet()
+    small = ParagraphStyle('pf_small', parent=styles['Normal'], fontSize=8, leading=10)
+    head = ParagraphStyle('pf_head', parent=styles['Normal'], fontSize=7, leading=8.5,
+                          textColor=colors.white, alignment=1, fontName='Helvetica-Bold')
+
+    buf = BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=landscape(A4),
+                            rightMargin=20, leftMargin=20, topMargin=28, bottomMargin=20)
+    el = [Paragraph(f"{_x(group_name)} - Profit Distribution", styles['Title']),
+          Paragraph(f"<i>Generated {_x(generated_at)} (Tanzania time). All amounts in TZS.</i>", styles['Normal']),
+          Spacer(1, 8)]
+
+    summary = [
+        ["Interest from loans", n(d["total_interest"]), "Total Hisa units", f'{d["total_hisa_units"]:,.2f}'],
+        ["Penalties", n(d["total_penalties"]), "Profit per unit", n(d["profit_per_unit"])],
+        ["Leadership pay (deducted)", n(d["leadership_pay_amount"]), "Net profit shared", n(d["net_profit_to_distribute"])],
+    ]
+    t = Table(summary, colWidths=[150, 90, 130, 90])
+    t.setStyle(TableStyle([('FONTSIZE', (0, 0), (-1, -1), 8.5), ('ALIGN', (1, 0), (1, -1), 'RIGHT'),
+                           ('ALIGN', (3, 0), (3, -1), 'RIGHT'), ('GRID', (0, 0), (-1, -1), 0.3, colors.grey),
+                           ('BACKGROUND', (0, 0), (0, -1), colors.HexColor('#f6f6f6')),
+                           ('BACKGROUND', (2, 0), (2, -1), colors.HexColor('#f6f6f6'))]))
+    el += [t, Spacer(1, 8)]
+
+    el.append(Paragraph(
+        "<b>How it works.</b> Total Savings = Hisa Anzia + Hisa + Jamii. "
+        "Net Savings = Total Savings - Loans - Penalties still owed. "
+        "Only Hisa earns profit, and only up to the Net Savings left after debts, so Hisa bought while a loan or "
+        "penalty is unpaid earns nothing until the debt is cleared. The net profit is shared equally per Hisa unit. "
+        "Final Payout = Total Savings + Profit Share - Loans - Penalties. A negative amount in red is still owed to the group. "
+        "<i>(-x.xx)</i> next to units shows units not counted because of debts.", small))
+    el.append(Spacer(1, 8))
+
+    cols = ["Member", "Hisa\nAnzia", "Hisa", "Jamii", "Total\nSavings", "Loans", "Penalties",
+            "Total\nDeductions", "Net\nSavings", "Hisa\nUnits", "Profit\nShare", "Final\nPayout"]
+    rows = [[Paragraph(c.replace("\n", "<br/>"), head) for c in cols]]
+    tot = dict(a=0, h=0, j=0, s=0, l=0, p=0, d=0, ns=0, u=0, ps=0, fp=0)
+    for m in d["breakdown"]:
+        lost = m.get("units_lost_to_debt") or 0
+        units = f'{m["hisa_units"]:.2f}' + (f' (-{lost:.2f})' if lost > 0 else "")
+        rows.append([Paragraph(_x(str(m["member_name"])), small), n(m["hisa_anzia"]), n(m["hisa_contributed"]),
+                     n(m["jamii"]), n(m["savings"]), n(m["loan_balance_due"]), n(m["penalties_due"]),
+                     n(m["total_deductions"]), n(m["net_savings"]), units, n(m["profit_share"]), n(m["total_payout"])])
+        for k, f in (("a", "hisa_anzia"), ("h", "hisa_contributed"), ("j", "jamii"), ("s", "savings"),
+                     ("l", "loan_balance_due"), ("p", "penalties_due"), ("d", "total_deductions"),
+                     ("ns", "net_savings"), ("u", "hisa_units"), ("ps", "profit_share"), ("fp", "total_payout")):
+            tot[k] += float(m[f] or 0)
+    rows.append(["TOTAL", n(tot["a"]), n(tot["h"]), n(tot["j"]), n(tot["s"]), n(tot["l"]), n(tot["p"]),
+                 n(tot["d"]), n(tot["ns"]), f'{tot["u"]:,.2f}', n(tot["ps"]), n(tot["fp"])])
+
+    last = len(rows) - 1
+    red_rows = [i for i, m in enumerate(d["breakdown"], start=1) if float(m["total_payout"] or 0) < 0]
+    table = Table(rows, colWidths=[96] + [60] * 11, repeatRows=1)
+    table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#198754')),
+        ('FONTSIZE', (0, 1), (-1, -1), 7.5),
+        ('GRID', (0, 0), (-1, -1), 0.3, colors.grey),
+        ('ALIGN', (1, 0), (-1, -1), 'RIGHT'),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('ROWBACKGROUNDS', (0, 1), (-1, last - 1), [colors.white, colors.HexColor('#f6f6f6')]),
+        ('LINEBEFORE', (1, 0), (1, -1), 1, colors.HexColor('#198754')),
+        ('LINEBEFORE', (5, 0), (5, -1), 1, colors.HexColor('#198754')),
+        ('LINEBEFORE', (8, 0), (8, -1), 1, colors.HexColor('#198754')),
+        ('LINEBEFORE', (9, 0), (9, -1), 1, colors.HexColor('#198754')),
+        ('FONTNAME', (0, last), (-1, last), 'Helvetica-Bold'),
+        ('BACKGROUND', (0, last), (-1, last), colors.HexColor('#e2efe8')),
+        ('FONTNAME', (-1, 1), (-1, last), 'Helvetica-Bold'),
+    ] + [('TEXTCOLOR', (-1, r_), (-1, r_), colors.red) for r_ in red_rows]))
+    el.append(table)
+    doc.build(el)
+    buf.seek(0)
+    return buf
+
+
+@app.route('/profits/download')
+@require_admin
+def profits_download():
+    """Profit distribution as a PDF the admin can share with members."""
+    db = get_db()
+    group_id = get_current_group_id()
+    if not group_id:
+        return "No group selected", 400
+
+    cur = get_cursor(db)
+    cur.execute("SELECT profits_unlocked FROM groups WHERE id = %s", (group_id,))
+    row = cur.fetchone()
+    cur.close()
+    if not (row and row.get('profits_unlocked')):
+        return "Profit distribution is locked for this group", 403
+
+    d = compute_profit_distribution(db, group_id)
+    if d.get("error"):
+        return d["error"], 400
+
+    group_name = get_group_settings(db, group_id).get("group_name", "Kikoba")
+    now_tz = datetime.utcnow() + timedelta(hours=3)
+    buf = build_profit_pdf(group_name, d, now_tz.strftime('%d %B %Y, %H:%M'))
+    filename = f"{str(group_name).replace(' ', '_')}_Profit_Distribution_{now_tz.strftime('%Y-%m-%d')}.pdf"
+    return send_file(buf, as_attachment=True, download_name=filename, mimetype="application/pdf")
+
 
 # ==================== REPORTS ====================
 

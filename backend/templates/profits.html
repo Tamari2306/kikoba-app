@@ -3,7 +3,7 @@
 
 <div class="mb-4">
     <h1 class="fw-bold"><i class="fas fa-chart-line me-2 text-success"></i>Profit Distribution</h1>
-    <p class="text-muted">Calculate and distribute profits based on HISA units (includes both Hisa and Jamii contributions)</p>
+    <p class="text-muted">Calculate and distribute profits based on HISA units, counted after loans and penalties still owed</p>
 </div>
 
 <div class="alert alert-info">
@@ -11,8 +11,10 @@
     <ul class="mb-0">
         <li><strong>Profit Sources:</strong> Interest from loans + Penalties collected</li>
         <li><strong>Deductions:</strong> Leadership Pay only</li>
-        <li><strong>Distribution Method:</strong> Net profit divided equally among all HISA units</li>
-        <li><strong>Member Payout:</strong> Savings (Hisa + Jamii) + Profit Share - Loans Due - Penalties Due</li>
+        <li><strong>Total Savings:</strong> Hisa Anzia + Hisa + Jamii. <strong>Net Savings:</strong> Total Savings - Loans - Penalties</li>
+        <li><strong>HISA Units:</strong> Only Hisa earns profit, and only up to the Net Savings left after debts (never more than the member's Hisa). Hisa bought while a loan or penalty is unpaid earns nothing until it is cleared.</li>
+        <li><strong>Distribution Method:</strong> Net profit divided equally among these HISA units</li>
+        <li><strong>Member Payout:</strong> Savings (Hisa + Jamii) + Profit Share - Loans Due - Penalties Due. A negative amount (red) means the member still owes the group.</li>
         <li><strong>⚠️ Important:</strong> Jamii is NO LONGER deducted from profits - it's returned to members like regular savings!</li>
     </ul>
 </div>
@@ -65,7 +67,7 @@
                 <div class="card-body">
                     <h6 class="text-muted">Total HISA Units</h6>
                     <h4 id="totalUnits" class="text-info mb-0">0 units</h4>
-                    <small class="text-muted">From Hisa</small>
+                    <small class="text-muted">From Hisa, after debts</small>
                 </div>
             </div>
         </div>
@@ -97,15 +99,26 @@
         <div class="table-responsive">
             <table class="table table-hover mb-0">
                 <thead class="table-light">
+                    <tr class="text-center small text-muted">
+                        <th></th>
+                        <th colspan="4" class="border-start">SAVINGS</th>
+                        <th colspan="3" class="border-start">OWED</th>
+                        <th class="border-start">LEFT</th>
+                        <th colspan="3" class="border-start">PROFIT &amp; PAYOUT</th>
+                    </tr>
                     <tr>
                         <th>Member</th>
-                        <th class="text-end">HISA Units</th>
-                        <th class="text-end">Savings (Anzia+Hisa+Jamii)</th>
-                        <th class="text-end">Profit Share</th>
-                        <th class="text-end text-danger">Loans Due</th>
-                        <th class="text-end text-warning">Penalties Due</th>
+                        <th class="text-end border-start">Hisa Anzia</th>
+                        <th class="text-end">Hisa</th>
+                        <th class="text-end">Jamii</th>
+                        <th class="text-end">Total Savings</th>
+                        <th class="text-end text-danger border-start">Loans</th>
+                        <th class="text-end text-warning">Penalties</th>
                         <th class="text-end">Total Deductions</th>
-                        <th class="text-end text-success">Final Payout</th>
+                        <th class="text-end border-start">Net Savings</th>
+                        <th class="text-end border-start">Hisa Units</th>
+                        <th class="text-end text-success">Profit Share</th>
+                        <th class="text-end text-success" title="Negative (red) = still owes the group">Final Payout</th>
                     </tr>
                 </thead>
                 <tbody id="breakdownTable"></tbody>
@@ -118,12 +131,21 @@
         <button id="exportBtn" class="btn btn-outline-primary">
             <i class="fas fa-download me-2"></i> Export to Excel
         </button>
+        <a id="pdfBtn" href="/profits/download" class="btn btn-outline-danger ms-2">
+            <i class="fas fa-file-pdf me-2"></i> Download PDF
+        </a>
     </div>
 </div>
 
 <script>
 function formatTZS(v) {
     return (v || 0).toLocaleString() + " TZS";
+}
+
+function esc(s) {
+    return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
 document.getElementById("calculateBtn").addEventListener("click", async () => {
@@ -154,14 +176,18 @@ document.getElementById("calculateBtn").addEventListener("click", async () => {
         const tbody = document.getElementById("breakdownTable");
         tbody.innerHTML = data.breakdown.map(m => `
             <tr>
-                <td class="fw-bold">${m.member_name}</td>
-                <td class="text-end">${m.hisa_units.toFixed(2)}</td>
-                <td class="text-end">${formatTZS(m.savings)}</td>
-                <td class="text-end text-success">${formatTZS(m.profit_share)}</td>
-                <td class="text-end text-danger">${formatTZS(m.loan_balance_due)}</td>
+                <td class="fw-bold">${esc(m.member_name)}</td>
+                <td class="text-end border-start">${formatTZS(m.hisa_anzia)}</td>
+                <td class="text-end">${formatTZS(m.hisa_contributed)}</td>
+                <td class="text-end">${formatTZS(m.jamii)}</td>
+                <td class="text-end fw-bold">${formatTZS(m.savings)}</td>
+                <td class="text-end text-danger border-start">${formatTZS(m.loan_balance_due)}</td>
                 <td class="text-end text-warning">${formatTZS(m.penalties_due)}</td>
-                <td class="text-end">${formatTZS(m.total_deductions)}</td>
-                <td class="text-end text-success"><strong>${formatTZS(m.total_payout)}</strong></td>
+                <td class="text-end fw-bold">${formatTZS(m.total_deductions)}</td>
+                <td class="text-end fw-bold border-start">${formatTZS(m.net_savings)}</td>
+                <td class="text-end border-start">${m.hisa_units.toFixed(2)}${m.units_lost_to_debt > 0 ? ` <small class="text-danger" title="Units not counted because of loans/penalties still owed">(-${m.units_lost_to_debt.toFixed(2)})</small>` : ""}</td>
+                <td class="text-end text-success">${formatTZS(m.profit_share)}</td>
+                <td class="text-end ${m.total_payout < 0 ? 'text-danger' : 'text-success'}"><strong>${formatTZS(m.total_payout)}</strong></td>
             </tr>
         `).join("");
 
@@ -184,10 +210,10 @@ document.getElementById("exportBtn").addEventListener("click", () => {
 
     const data = window.profitData;
     
-    let csv = "Member,HISA Units,Savings (Anzia+Hisa+Jamii),Profit Share,Loans Due,Penalties Due,Total Deductions,Final Payout\n";
-    
+    let csv = "Member,Hisa Anzia,Hisa,Jamii,Total Savings,Loans,Penalties,Total Deductions,Net Savings,Hisa Units,Units Not Counted (Debts),Profit Share,Final Payout\n";
+
     data.breakdown.forEach(m => {
-        csv += `"${m.member_name}",${m.hisa_units.toFixed(2)},${m.savings},${m.profit_share},${m.loan_balance_due},${m.penalties_due},${m.total_deductions},${m.total_payout}\n`;
+        csv += `"${String(m.member_name).replace(/"/g, '""')}",${m.hisa_anzia},${m.hisa_contributed},${m.jamii},${m.savings},${m.loan_balance_due},${m.penalties_due},${m.total_deductions},${m.net_savings},${m.hisa_units.toFixed(2)},${m.units_lost_to_debt.toFixed(2)},${m.profit_share},${m.total_payout}\n`;
     });
 
     csv += `\nSummary\n`;
