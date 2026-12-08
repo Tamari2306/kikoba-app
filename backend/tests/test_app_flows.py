@@ -128,3 +128,48 @@ def test_settings_read_and_admin_write(client, asha, neema):
 def test_full_report(client, asha):
     rows = client.get("/api/reports", headers=asha).get_json()["report"]
     assert rows and {"member_name", "total_savings", "remaining_loans", "total_penalties", "net_contribution_position"} <= set(rows[0])
+
+
+def test_profits_follow_net_savings_rule(client, asha, sql):
+    """Tamar's rule: only Hisa left after loans + penalties earns profit; payout may be negative."""
+    sql("UPDATE groups SET profits_unlocked = 1 WHERE id = 1")
+    try:
+        body = client.get("/api/profits/summary", headers=asha).get_json()
+        rows = {r["member_name"]: r for r in body["breakdown"]}
+        for r in rows.values():
+            assert {"hisa_anzia", "hisa_contributed", "jamii", "net_savings", "units_lost_to_debt"} <= set(r)
+            # qualifying Hisa never exceeds what is left after debts
+            unit = 5000
+            assert r["hisa_units"] * unit <= max(r["net_savings"], 0) + 1
+        rehema = rows["Rehema Ally"]  # 1,000,000 loan, 600,000 still owed in the seed
+        assert rehema["net_savings"] < rehema["hisa_contributed"]
+        assert rehema["units_lost_to_debt"] > 0
+        assert rehema["total_payout"] < 0  # owes the group more than she has saved
+        pdf = client.get("/profits/download", headers=asha)
+        assert pdf.status_code == 200 and pdf.mimetype == "application/pdf"
+    finally:
+        sql("UPDATE groups SET profits_unlocked = 0 WHERE id = 1")
+
+
+def test_member_management(client, asha, neema, sql):
+    h = lambda k: {**asha, "Idempotency-Key": k}
+    r = client.post("/api/members", json={"name": "Mwanachama Mpya", "phone": "255711000111"}, headers=h("mm-add"))
+    assert r.status_code == 200
+    mid = r.get_json()["id"]
+    # edit name / phone
+    assert client.put(f"/api/members/{mid}", json={"name": "Mwanachama Mpya Kabisa", "phone": "255711000112"}, headers=h("mm-edit")).status_code == 200
+    # login email (admin only, unique in the group, validated)
+    assert client.put(f"/api/members/{mid}/contact", json={"email": "Mpya@Example.com"}, headers=h("mm-mail")).status_code == 200
+    c = client.get(f"/api/members/{mid}/contact", headers=asha).get_json()
+    assert c["email"] == "mpya@example.com" and c["linked"] is False
+    assert client.put(f"/api/members/{mid}/contact", json={"email": "not-an-email"}, headers=h("mm-mail2")).status_code == 400
+    assert client.put(f"/api/members/3/contact", json={"email": "mpya@example.com"}, headers=h("mm-mail3")).get_json()["code"] == "EMAIL_TAKEN"
+    assert client.get(f"/api/members/{mid}/contact", headers=neema).status_code == 403
+    # role + active
+    assert client.post("/api/member/set-role", json={"member_id": mid, "role": "treasurer"}, headers=h("mm-role")).status_code == 200
+    assert client.post("/api/member/toggle-active", json={"member_id": mid, "is_active": False}, headers=h("mm-off")).status_code == 200
+    row = sql("SELECT role, is_active FROM members WHERE id = %s", (mid,))[0]
+    assert row["role"] == "treasurer" and row["is_active"] == 0
+    # delete works only without records
+    assert client.delete(f"/api/members/{mid}", headers=h("mm-del")).status_code == 200
+    assert client.delete("/api/members/4", headers=h("mm-del2")).status_code == 400  # Juma has records

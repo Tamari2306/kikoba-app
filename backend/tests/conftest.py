@@ -53,6 +53,15 @@ def seeded():
     seed_dev.PASSWORD = os.environ.get("DEV_SEED_PASSWORD", "change-me-dev-password")
     conn = psycopg2.connect(url)
     try:
+        # Dev only (load_env refused anything else): end stale "idle in transaction" sessions left
+        # by an interrupted earlier run, or the TRUNCATE in the seed waits for them and times out.
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                   WHERE datname = current_database() AND pid <> pg_backend_pid()
+                     AND state = 'idle in transaction' AND usename = current_user"""
+            )
+        conn.commit()
         seed_dev.seed_sql(conn)
     finally:
         conn.close()

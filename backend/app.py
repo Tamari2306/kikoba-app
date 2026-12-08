@@ -65,11 +65,12 @@ init_db_app(app)
 
 # ── Loopay mobile app (additive): Bearer auth, /api/me, devices, app-config, account delete ──
 from mobile_auth import init_mobile_auth
-from mobile_routes import init_mobile_routes, init_profit_routes
+from mobile_routes import init_member_contact_routes, init_mobile_routes, init_profit_routes
 from idempotency import idempotent
 init_mobile_auth(app)
 init_mobile_routes(app)
 init_profit_routes(app)
+init_member_contact_routes(app)
 
 # Create upload folder
 UPLOAD_FOLDER = app.config['UPLOAD_FOLDER']
@@ -3592,13 +3593,14 @@ def add_member():
     
     cursor = get_cursor(db)
     cursor.execute(
-        "INSERT INTO members (group_id, name, phone, joined_date, is_system, role, is_active) VALUES (%s, %s, %s, %s, 0, 'member', 1)",
+        "INSERT INTO members (group_id, name, phone, joined_date, is_system, role, is_active) VALUES (%s, %s, %s, %s, 0, 'member', 1) RETURNING id",
         (group_id, name, phone, datetime.now().strftime("%Y-%m-%d"))
     )
+    new_id = cursor.fetchone()["id"]  # additive (mobile): return the new member's id
     db.commit()
     cursor.close()
     
-    return jsonify({"status": "success"})
+    return jsonify({"status": "success", "id": new_id})
 
 
 @app.route('/api/members/<int:member_id>', methods=['PUT', 'DELETE'])

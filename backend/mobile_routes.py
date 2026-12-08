@@ -169,5 +169,61 @@ def init_profit_routes(app):
         cur.close()
         if not (row and row.get("profits_unlocked")):
             return _error(403, "PROFITS_LOCKED", "The profit report is not unlocked for this group")
-        # Reuse the existing calculation untouched.
-        return current_app.view_functions["calculate_profits"]()
+        # Reuse the existing calculation untouched (Net-savings rule lives in app.py).
+        resp = current_app.view_functions["calculate_profits"]()
+        body = resp.get_json(silent=True) if hasattr(resp, "get_json") else None
+        if isinstance(body, dict) and body.get("error"):
+            # e.g. every member's Hisa is used up by loans/penalties: nothing qualifies for profit
+            return _error(409, "NO_PROFIT_UNITS", body["error"])
+        return resp
+
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def init_member_contact_routes(app):
+
+    @app.route("/api/members/<int:member_id>/contact", methods=["GET", "PUT"])
+    def member_contact(member_id):
+        """
+        Admin: read / set a member's login email (members.email). A member signs up in the app with
+        this email and is linked to their member record automatically. Not money data; audited.
+        GET -> {"id","name","phone","email","linked"}   PUT {"email": "..." | ""}
+        """
+        if session.get("role") != "admin":
+            return _error(403, "FORBIDDEN", "Admin access required")
+        group_id = session.get("group_id")
+        if not group_id:
+            return _error(400, "NO_GROUP", "No group selected")
+        db = get_db()
+        cur = get_cursor(db)
+        cur.execute("SELECT id, name, phone, email, user_id, is_system FROM members WHERE id = %s AND group_id = %s",
+                    (member_id, group_id))
+        m = cur.fetchone()
+        if not m or m["is_system"]:
+            cur.close()
+            return _error(404, "NOT_FOUND", "Member not found in this group")
+        if request.method == "GET":
+            cur.close()
+            return jsonify({"id": m["id"], "name": m["name"], "phone": m["phone"], "email": m["email"],
+                            "linked": m["user_id"] is not None})
+        email = str((request.get_json(silent=True) or {}).get("email") or "").strip().lower()
+        if email and not EMAIL_RE.match(email):
+            cur.close()
+            return _error(400, "VALIDATION", "That email address does not look right")
+        if email:
+            cur.execute("SELECT id FROM members WHERE group_id = %s AND lower(email) = %s AND id <> %s",
+                        (group_id, email, member_id))
+            if cur.fetchone():
+                cur.close()
+                return _error(409, "EMAIL_TAKEN", "Another member of this group already uses this email")
+        cur.execute("UPDATE members SET email = %s WHERE id = %s AND group_id = %s", (email or None, member_id, group_id))
+        cur.execute(
+            """INSERT INTO audit_log (group_id, actor_id, actor_name, actor_role, action, summary)
+               VALUES (%s, %s, %s, %s, 'set_member_email', %s)""",
+            (group_id, session.get("member_id"), session.get("member_name"), session.get("role"),
+             f"Set the app login email of {m['name']}" if email else f"Removed the app login email of {m['name']}"),
+        )
+        db.commit()
+        cur.close()
+        return jsonify({"status": "success"})
