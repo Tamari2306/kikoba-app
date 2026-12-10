@@ -65,7 +65,8 @@ init_db_app(app)
 
 # ── Loopay mobile app (additive): Bearer auth, /api/me, devices, app-config, account delete ──
 from mobile_auth import init_mobile_auth
-from mobile_routes import init_member_contact_routes, init_mobile_routes, init_money_out_push, init_profit_routes, init_statement_routes
+from mobile_routes import (init_member_contact_routes, init_mobile_routes, init_money_out_push, init_profit_routes,
+                           init_statement_routes, init_subscription_routes)
 from idempotency import idempotent
 init_mobile_auth(app)
 init_mobile_routes(app)
@@ -73,6 +74,7 @@ init_profit_routes(app)
 init_member_contact_routes(app)
 init_statement_routes(app)
 init_money_out_push(app)
+init_subscription_routes(app, lambda db, gid: get_group_subscription_status(db, gid), lambda n: subscription_amount(n))
 
 # Create upload folder
 UPLOAD_FOLDER = app.config['UPLOAD_FOLDER']
@@ -99,8 +101,14 @@ def get_current_group_id():
 
 # ==================== SUBSCRIPTION CONSTANTS & HELPERS ====================
 
-RATE_PER_MEMBER = 1000  # TZS per member per month
+RATE_PER_MEMBER = int(os.environ.get("SUBSCRIPTION_PER_MEMBER_TZS", "1000"))  # TZS per member per month
+SUBSCRIPTION_MIN_TZS = int(os.environ.get("SUBSCRIPTION_MIN_TZS", "30000"))  # minimum per group per month
 GRACE_DAYS      = 7
+
+
+def subscription_amount(member_count):
+    """Monthly price: RATE_PER_MEMBER per active member, never below SUBSCRIPTION_MIN_TZS."""
+    return max(SUBSCRIPTION_MIN_TZS, int(member_count or 0) * RATE_PER_MEMBER)
 
 
 def get_group_subscription_status(db, group_id):
@@ -181,7 +189,7 @@ def generate_monthly_bill(db, group_id):
     row = cursor.fetchone()
     is_free = bool(list(row.values())[0]) if row else False
 
-    amount_due = 0 if is_free else int(member_count) * RATE_PER_MEMBER
+    amount_due = 0 if is_free else subscription_amount(member_count)
     status     = "free" if is_free else "unpaid"
 
     try:
@@ -2702,6 +2710,21 @@ def _ensure_addons(db):
     _ADDONS_READY = True
  
  
+# Premium = the paid add-on stored as 'sms_reminders' in group_addons (key kept so existing
+# payments stay valid). It includes SMS repayment reminders and the profit-sharing report.
+PREMIUM_ADDON = "sms_reminders"
+
+
+def premium_active(db, group_id):
+    """True while the group's Premium add-on is paid up."""
+    try:
+        return _addon_status(db, group_id, PREMIUM_ADDON)[0]
+    except Exception as e:
+        print(f"premium check failed: {e}")
+        db.rollback()
+        return False
+
+
 def _addon_status(db, group_id, addon="sms_reminders", today=None):
     """Returns (is_active, active_until_date_or_None) for a paid add-on."""
     _ensure_addons(db)
@@ -3145,7 +3168,7 @@ def send_subscription_due_reminders():
             skipped += 1
             continue
  
-        amount = int(row['member_count']) * RATE_PER_MEMBER
+        amount = subscription_amount(row['member_count'])
         expiry = row['subscription_expires']
         if isinstance(expiry, str):
             expiry = datetime.strptime(expiry[:10], "%Y-%m-%d").date()
@@ -5061,7 +5084,7 @@ def profits_page():
     )
     row = cursor.fetchone()
     cursor.close()
-    unlocked = row and row.get('profits_unlocked')
+    unlocked = (row and row.get('profits_unlocked')) or premium_active(db, group_id)
     if not unlocked:
         return render_template('profits_locked.html')
     return render_template('profits.html')
@@ -5330,7 +5353,7 @@ def profits_download():
     cur.execute("SELECT profits_unlocked FROM groups WHERE id = %s", (group_id,))
     row = cur.fetchone()
     cur.close()
-    if not (row and row.get('profits_unlocked')):
+    if not ((row and row.get('profits_unlocked')) or premium_active(db, group_id)):
         return "Profit distribution is locked for this group", 403
 
     d = compute_profit_distribution(db, group_id)

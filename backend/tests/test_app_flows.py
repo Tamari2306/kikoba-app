@@ -249,6 +249,57 @@ def test_money_out_notifies_members_once(client, asha, users, sql, monkeypatch):
         post(client, asha, "/api/loans", {"member_id": 5, "principal": 200000}, "flow-push-loan")  # retry
         assert len(sent) == n  # a replayed request never notifies twice
         post(client, asha, "/api/contributions", {"member_id": 4, "type": "hisa", "amount": 5000, "transaction_date": "2026-11-18"}, "flow-push-c")
-        assert len(sent) == n  # money coming in does not notify everyone
+        assert len(sent) == n  # a receipt for another member does not reach Neema
     finally:
         sql("DELETE FROM device_tokens WHERE expo_token = 'ExponentPushToken[moneyout1234567]'")
+
+
+def test_subscription_pricing_minimum_then_per_member():
+    from app import subscription_amount
+    assert subscription_amount(0) == 30000
+    assert subscription_amount(12) == 30000      # under 30 members: the minimum
+    assert subscription_amount(30) == 30000
+    assert subscription_amount(45) == 45000      # above 30: 1,000 per member
+
+
+def test_premium_opens_profit_sharing_and_summary_shows_it(client, asha, neema, sql):
+    sql("UPDATE groups SET profits_unlocked = 0 WHERE id = 1")
+    sql("DELETE FROM group_addons WHERE group_id = 1")
+    try:
+        assert client.get("/api/profits/summary", headers=asha).get_json()["code"] == "PROFITS_LOCKED"
+        summary = client.get("/api/subscription/summary", headers=neema).get_json()
+        assert summary["premium"]["active"] is False
+        assert summary["monthly_amount"] == (0 if summary["is_free"] else 30000) and summary["pricing"] == {"min_tzs": 30000, "per_member_tzs": 1000}
+        sql("INSERT INTO group_addons (group_id, addon, active_from, active_until, amount_paid) "
+            "VALUES (1, 'sms_reminders', CURRENT_DATE - 1, CURRENT_DATE + 29, 0)")
+        assert client.get("/api/subscription/summary", headers=neema).get_json()["premium"]["active"] is True
+        assert client.get("/api/profits/summary", headers=asha).status_code == 200
+        assert client.get("/profits/download", headers=asha).status_code == 200
+    finally:
+        sql("DELETE FROM group_addons WHERE group_id = 1")
+
+
+def test_contribution_sends_receipt_to_member_and_leaders(client, asha, users, sql, monkeypatch):
+    import mobile_routes
+    import push
+
+    sent = []
+
+    class Resp:
+        def json(self):
+            return {"data": [{"status": "ok"}]}
+
+    monkeypatch.setattr(mobile_routes, "PUSH_IN_BACKGROUND", False)
+    monkeypatch.setattr(push.requests, "post", lambda url, json=None, headers=None, timeout=None: sent.append(json) or Resp())
+    calls = []
+    real = push.send_push
+    monkeypatch.setattr(push, "send_push", lambda db, ids, *a, **k: calls.append(sorted(ids)) or real(db, ids, *a, **k))
+    neema_id = sql("SELECT id FROM members WHERE email = 'neema.dev@example.com' AND group_id = 1")[0]["id"]
+    asha_id = sql("SELECT id FROM members WHERE email = 'asha.dev@example.com' AND group_id = 1")[0]["id"]
+    r = post(client, asha, "/api/contributions", {"member_id": neema_id, "type": "hisa", "amount": 15000, "transaction_date": "2026-11-18"}, "flow-receipt-c")
+    assert r.status_code == 200
+    assert calls, "a receipt should be sent"
+    ids = calls[-1]
+    assert neema_id in ids and asha_id not in ids   # the member gets it; the person who recorded it does not
+    leaders = {r["id"] for r in sql("SELECT id FROM members WHERE group_id = 1 AND role IN ('admin','treasurer') AND is_active = 1")}
+    assert (leaders - {asha_id}) <= set(ids)

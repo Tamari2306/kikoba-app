@@ -93,7 +93,7 @@
                             <tr>
                                 <th>ID</th><th>Name</th><th>Members</th>
                                 <th>Contributions</th><th>Status</th>
-                                <th>Expires</th><th>Profits</th><th>SMS reminders</th><th>Actions</th>
+                                <th>Expires</th><th>Profits</th><th>Premium</th><th>Actions</th>
                             </tr>
                         </thead>
                         <tbody id="groupsBody"></tbody>
@@ -175,7 +175,7 @@
     <div class="modal-dialog">
         <div class="modal-content bg-dark border border-secondary">
             <div class="modal-header border-secondary">
-                <h5 class="modal-title text-white" id="addonTitle">SMS reminders</h5>
+                <h5 class="modal-title text-white" id="addonTitle">Premium</h5>
                 <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
             </div>
             <div class="modal-body">
@@ -464,7 +464,7 @@ function openAddon(groupId) {
     const g = allGroups.find(x => x.id === groupId) || {name: ''};
     const a = addons[groupId] || {};
     document.getElementById('addonGroupId').value = groupId;
-    document.getElementById('addonTitle').textContent = `SMS reminders: ${g.name}`;
+    document.getElementById('addonTitle').textContent = `Premium (SMS reminders + profit sharing): ${g.name}`;
     document.getElementById('addonCurrent').textContent = a.active
         ? `Currently ON until ${a.active_until}. New days are added after that date.`
         : 'Currently OFF. Days start from today.';
@@ -492,7 +492,7 @@ async function submitAddon() {
     const data = await res.json();
     if (res.ok) {
         bootstrap.Modal.getInstance(document.getElementById('addonModal')).hide();
-        alert(`SMS reminders are ON for ${data.group} until ${data.active_until}.`);
+        alert(`Premium is ON for ${data.group} until ${data.active_until}.`);
         loadStats();
     } else {
         alert(data.error || 'Failed');
@@ -501,7 +501,7 @@ async function submitAddon() {
 
 async function stopAddon(groupId) {
     const g = allGroups.find(x => x.id === groupId) || {name: ''};
-    if (!confirm(`Switch SMS reminders OFF for ${g.name} starting today?`)) return;
+    if (!confirm(`Switch Premium OFF for ${g.name} starting today?`)) return;
     const res = await fetch(`/api/owner/group/${groupId}/addon/stop`, {method: 'POST'});
     const data = await res.json();
     if (!res.ok) { alert(data.error || 'Failed'); return; }

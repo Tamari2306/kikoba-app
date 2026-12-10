@@ -31,6 +31,35 @@ def _bearer_user():
     return g.bearer_payload["sub"]
 
 
+PREMIUM_ADDON = "sms_reminders"   # same key app.py uses; see premium_active() there
+
+
+def _today_eat():
+    from datetime import datetime, timedelta
+    return (datetime.utcnow() + timedelta(hours=3)).date()
+
+
+def premium_status(db, group_id):
+    """{"active": bool, "until": "YYYY-MM-DD"|None} for the group's Premium add-on."""
+    today = _today_eat()
+    cur = get_cursor(db)
+    try:
+        cur.execute(
+            """SELECT MAX(active_until) AS until FROM group_addons
+               WHERE group_id = %s AND addon = %s AND active_from <= %s AND active_until >= %s""",
+            (group_id, PREMIUM_ADDON, today, today),
+        )
+        row = cur.fetchone()
+    except Exception as e:  # table missing on a fresh database
+        print(f"premium status failed: {e}")
+        db.rollback()
+        row = None
+    finally:
+        cur.close()
+    until = row["until"] if row else None
+    return {"active": until is not None, "until": until.isoformat() if until else None}
+
+
 def init_mobile_routes(app):
 
     @app.route("/api/devices/register", methods=["POST"])
@@ -169,8 +198,9 @@ def init_profit_routes(app):
         cur.execute("SELECT profits_unlocked FROM groups WHERE id = %s", (group_id,))
         row = cur.fetchone()
         cur.close()
-        if not (row and row.get("profits_unlocked")):
-            return _error(403, "PROFITS_LOCKED", "The profit report is not unlocked for this group")
+        premium = premium_status(get_db(), group_id)["active"]
+        if not ((row and row.get("profits_unlocked")) or premium):
+            return _error(403, "PROFITS_LOCKED", "Profit sharing is a Premium feature for this group")
         # Reuse the existing calculation untouched (Net-savings rule lives in app.py).
         resp = current_app.view_functions["calculate_profits"]()
         body = resp.get_json(silent=True) if hasattr(resp, "get_json") else None
@@ -335,9 +365,18 @@ def init_statement_routes(app):
         return jsonify({"statements": rows})
 
 
-# ---------------------------------------------------------------- money-out notifications
-MONEY_OUT_ENDPOINTS = ("add_loan", "expenses_add", "record_jamii_deduction")
+# ---------------------------------------------------------------- notifications for every record
+# Money leaving the group -> every active member. Money/penalties for one member -> that member
+# (a receipt) plus the group's leaders. Money Check -> everyone. All in Swahili.
+NOTIFY_ENDPOINTS = (
+    "add_loan", "expenses_add", "record_jamii_deduction",              # money out: everyone
+    "add_contribution", "add_rejesho", "add_penalty", "record_penalty_payment",  # member + leaders
+    "reconciliation_record",                                             # money check: everyone
+)
+MONEY_OUT_ENDPOINTS = NOTIFY_ENDPOINTS[:3]
 PUSH_IN_BACKGROUND = True   # tests switch this off to run the send inline
+
+_TYPE_SW = {"hisa": "Hisa", "hisa anzia": "Hisa Anzia", "jamii": "Jamii"}
 
 
 def _tzs_text(v):
@@ -347,26 +386,72 @@ def _tzs_text(v):
         return "TZS ?"
 
 
-def _money_out_message(cur, endpoint, body, group_id):
-    """(title, body, data) in Swahili for a successful money-out action, or None."""
+def _member(cur, member_id, group_id):
+    cur.execute("SELECT id, name FROM members WHERE id = %s AND group_id = %s", (member_id, group_id))
+    return cur.fetchone()
+
+
+def _record_message(cur, endpoint, body, view_args, group_id, response_json):
+    """(title, text, data, audience) where audience is "all" or a member id; or None."""
     if endpoint == "add_loan":
-        cur.execute("SELECT name FROM members WHERE id = %s AND group_id = %s", (body.get("member_id"), group_id))
-        m = cur.fetchone()
-        who = m["name"] if m else "mwanachama"
+        m = _member(cur, body.get("member_id"), group_id)
         return ("Mkopo umetolewa",
-                f"{_tzs_text(body.get('principal'))} imetolewa kama mkopo kwa {who}.",
-                {"type": "money_out", "kind": "loan", "url": "/activity"})
+                f"{_tzs_text(body.get('principal'))} imetolewa kama mkopo kwa {m['name'] if m else 'mwanachama'}.",
+                {"type": "money_out", "kind": "loan", "url": "/activity"}, "all")
     if endpoint == "expenses_add":
         to = str(body.get("paid_to") or "").strip()
         what = str(body.get("description") or body.get("category") or "").strip()
         detail = " · ".join(x for x in (to, what) if x)[:120]
         return ("Pesa imetoka: matumizi",
                 f"{_tzs_text(body.get('amount'))} imetumika" + (f" ({detail})." if detail else "."),
-                {"type": "money_out", "kind": "expense", "url": "/activity"})
+                {"type": "money_out", "kind": "expense", "url": "/activity"}, "all")
     if endpoint == "record_jamii_deduction":
         return ("Pesa imetoka: Jamii",
                 f"{_tzs_text(body.get('amount'))} imetolewa kutoka mfuko wa Jamii.",
-                {"type": "money_out", "kind": "jamii", "url": "/activity"})
+                {"type": "money_out", "kind": "jamii", "url": "/activity"}, "all")
+    if endpoint == "add_contribution":
+        m = _member(cur, body.get("member_id"), group_id)
+        if not m:
+            return None
+        kind = _TYPE_SW.get(str(body.get("type") or "").lower(), str(body.get("type") or "Mchango"))
+        return ("Mchango umerekodiwa",
+                f"{kind} {_tzs_text(body.get('amount'))} ya {m['name']} imerekodiwa.",
+                {"type": "record", "kind": "contribution", "url": "/contributions"}, m["id"])
+    if endpoint == "add_rejesho":
+        cur.execute("SELECT m.id, m.name FROM loans l JOIN members m ON m.id = l.member_id WHERE l.id = %s AND l.group_id = %s",
+                    (body.get("loan_id"), group_id))
+        m = cur.fetchone()
+        if not m:
+            return None
+        return ("Rejesho limepokelewa",
+                f"Rejesho la {_tzs_text(body.get('amount'))} la {m['name']} limerekodiwa.",
+                {"type": "record", "kind": "repayment", "url": "/loans"}, m["id"])
+    if endpoint == "add_penalty":
+        m = _member(cur, body.get("member_id"), group_id)
+        if not m:
+            return None
+        why = str(body.get("description") or "").strip()[:80]
+        return ("Adhabu imeandikwa",
+                f"{m['name']} ameandikiwa adhabu ya {_tzs_text(body.get('amount'))}" + (f": {why}." if why else "."),
+                {"type": "record", "kind": "penalty", "url": "/"}, m["id"])
+    if endpoint == "record_penalty_payment":
+        cur.execute("SELECT m.id, m.name FROM penalties p JOIN members m ON m.id = p.member_id WHERE p.id = %s AND p.group_id = %s",
+                    (view_args.get("penalty_id"), group_id))
+        m = cur.fetchone()
+        if not m:
+            return None
+        return ("Malipo ya adhabu yamepokelewa",
+                f"{_tzs_text(body.get('amount'))} ya adhabu ya {m['name']} imelipwa.",
+                {"type": "record", "kind": "penalty_payment", "url": "/"}, m["id"])
+    if endpoint == "reconciliation_record":
+        check = (response_json or {}).get("check") or {}
+        status = check.get("status")
+        verdict = {"matched": "Salio limelingana na kumbukumbu.",
+                   "short": f"Pungufu ya {_tzs_text(abs(check.get('difference') or 0))} ikilinganishwa na kumbukumbu.",
+                   "over": f"Ziada ya {_tzs_text(check.get('difference'))} ikilinganishwa na kumbukumbu."}.get(status, "")
+        return ("Ukaguzi wa pesa umefanyika",
+                f"Salio halisi: {_tzs_text(check.get('actual', body.get('actual_balance')))}. {verdict}".strip(),
+                {"type": "record", "kind": "money_check", "url": "/group?view=money"}, "all")
     return None
 
 
@@ -385,7 +470,7 @@ def _send_in_background(dsn, member_ids, title, text, data):
         send_push(conn, member_ids, title, text, data)
         conn.commit()
     except Exception as e:  # never let a notification failure surface anywhere
-        print(f"money-out push failed: {e}")
+        print(f"push failed: {e}")
     finally:
         if conn is not None:
             try:
@@ -396,17 +481,15 @@ def _send_in_background(dsn, member_ids, title, text, data):
 
 def init_money_out_push(app):
     """
-    After money leaves the group (loan issued, expense, Jamii deduction) and the action
-    succeeded, every active member with the app gets a push notification. Works for actions
-    recorded on the web too. Replays of the same Idempotency-Key never notify twice.
-    Push via Expo is free; members without the app get nothing (no SMS).
+    After a recording action succeeds (web or app), send a push notification (Expo, free).
+    Replays of the same Idempotency-Key never notify twice. Members without the app get nothing.
     """
     import threading
 
     @app.after_request
-    def _money_out_push(response):
+    def _record_push(response):
         try:
-            if (request.method != "POST" or request.endpoint not in MONEY_OUT_ENDPOINTS
+            if (request.method != "POST" or request.endpoint not in NOTIFY_ENDPOINTS
                     or response.status_code >= 400 or response.headers.get("Idempotent-Replayed")):
                 return response
             group_id = session.get("group_id")
@@ -414,16 +497,29 @@ def init_money_out_push(app):
                 return response
             db = get_db()
             cur = get_cursor(db)
-            msg = _money_out_message(cur, request.endpoint, request.get_json(silent=True) or {}, group_id)
-            cur.execute(
-                "SELECT id FROM members WHERE group_id = %s AND COALESCE(is_active, 1) = 1 AND COALESCE(is_system, 0) = 0",
-                (group_id,),
-            )
-            member_ids = [r["id"] for r in cur.fetchall()]
-            cur.close()
-            if not msg or not member_ids:
+            msg = _record_message(cur, request.endpoint, request.get_json(silent=True) or {},
+                                  request.view_args or {}, group_id, response.get_json(silent=True))
+            if not msg:
+                cur.close()
                 return response
-            title, text, data = msg
+            title, text, data, audience = msg
+            if audience == "all":
+                cur.execute(
+                    "SELECT id FROM members WHERE group_id = %s AND COALESCE(is_active, 1) = 1 AND COALESCE(is_system, 0) = 0",
+                    (group_id,),
+                )
+                member_ids = [r["id"] for r in cur.fetchall()]
+            else:
+                # the member concerned, plus the other leaders (not the person who recorded it)
+                cur.execute(
+                    """SELECT id FROM members WHERE group_id = %s AND COALESCE(is_active, 1) = 1
+                         AND COALESCE(is_system, 0) = 0 AND role IN ('admin', 'treasurer') AND id <> %s""",
+                    (group_id, session.get("member_id") or 0),
+                )
+                member_ids = sorted({audience, *[r["id"] for r in cur.fetchall()]})
+            cur.close()
+            if not member_ids:
+                return response
             if PUSH_IN_BACKGROUND:
                 dsn = current_app.config.get("DATABASE_URL") or os.environ.get("DATABASE_URL", "")
                 threading.Thread(target=_send_in_background, args=(dsn, member_ids, title, text, data), daemon=True).start()
@@ -432,9 +528,66 @@ def init_money_out_push(app):
                 send_push(db, member_ids, title, text, data)
                 db.commit()
         except Exception as e:
-            print(f"money-out push error: {e}")
+            print(f"record push error: {e}")
             try:
                 get_db().rollback()
             except Exception:
                 pass
         return response
+
+
+# ---------------------------------------------------------------- subscription summary for the app
+def init_subscription_routes(app, get_status, amount_for):
+    """
+    GET /api/subscription/summary (any member): plan status, this month's price, Premium status
+    and how to pay. `get_status(db, group_id)` and `amount_for(member_count)` come from app.py.
+    Optional env: SUBSCRIPTION_PAY_INSTRUCTIONS (text), PREMIUM_PRICE_TZS (number).
+    """
+
+    @app.route("/api/subscription/summary", methods=["GET"])
+    def subscription_summary():
+        if not session.get("role"):
+            return _error(401, "UNAUTHENTICATED", "Authentication required")
+        group_id = session.get("group_id")
+        if not group_id:
+            return _error(400, "NO_GROUP", "No group selected")
+        db = get_db()
+        st = get_status(db, group_id)
+        cur = get_cursor(db)
+        cur.execute("SELECT subscription_expires, COALESCE(is_free, 0) AS is_free FROM groups WHERE id = %s", (group_id,))
+        grp = cur.fetchone() or {}
+        cur.execute("SELECT COUNT(*) AS n FROM members WHERE group_id = %s AND is_active = 1 AND COALESCE(is_system, 0) = 0", (group_id,))
+        members = int(cur.fetchone()["n"])
+        cur.execute(
+            """SELECT period_start::text, period_end::text, member_count, amount_due, amount_paid, status,
+                      payment_reference, paid_at::text
+               FROM subscriptions WHERE group_id = %s ORDER BY period_start DESC LIMIT 6""",
+            (group_id,),
+        )
+        history = [dict(r) for r in cur.fetchall()]
+        cur.close()
+
+        def iso(v):
+            return v.isoformat() if hasattr(v, "isoformat") else (str(v)[:10] if v else None)
+
+        premium_price = os.environ.get("PREMIUM_PRICE_TZS", "").strip()
+        return jsonify({
+            "status": st.get("status"),
+            "is_free": bool(st.get("is_free")),
+            "days_remaining": st.get("days_remaining"),
+            "expires": iso(grp.get("subscription_expires")),
+            "grace_until": iso(st.get("grace_until")),
+            "member_count": members,
+            "monthly_amount": 0 if st.get("is_free") else amount_for(members),
+            "pricing": {
+                "min_tzs": int(os.environ.get("SUBSCRIPTION_MIN_TZS", "30000")),
+                "per_member_tzs": int(os.environ.get("SUBSCRIPTION_PER_MEMBER_TZS", "1000")),
+            },
+            "premium": {
+                **premium_status(db, group_id),
+                "features": ["profits", "sms_reminders"],
+                "price_tzs": int(premium_price) if premium_price.isdigit() else None,
+            },
+            "pay_instructions": os.environ.get("SUBSCRIPTION_PAY_INSTRUCTIONS", "").strip() or None,
+            "history": history,
+        })
