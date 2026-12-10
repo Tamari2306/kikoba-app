@@ -23,7 +23,7 @@ def _tokens_for_members(db, member_ids):
     cur.execute(
         """SELECT DISTINCT d.expo_token
            FROM device_tokens d
-           JOIN members m ON m.user_id = d.auth_user_id
+           JOIN members m ON (m.user_id = d.auth_user_id OR m.id = ANY(d.member_ids))
            WHERE m.id = ANY(%s) AND COALESCE(m.is_active, 1) = 1""",
         (list(member_ids),),
     )

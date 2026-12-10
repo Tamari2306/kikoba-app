@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "dev"))
 sys.path.insert(0, str(ROOT / "backend"))
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+os.environ.setdefault("LOOPAY_TOKEN_SECRET", "test-only-secret-" + "x" * 40)
 
 TEST_KEY = ec.generate_private_key(ec.SECP256R1())
 OTHER_KEY = ec.generate_private_key(ec.SECP256R1())

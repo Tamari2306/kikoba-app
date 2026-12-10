@@ -22,16 +22,22 @@ CREATE TABLE IF NOT EXISTS public.idempotency_keys (
 );
 CREATE INDEX IF NOT EXISTS idx_idempotency_created ON public.idempotency_keys (created_at);
 
--- Expo push tokens, one row per device, linked to the Supabase user (a person across groups)
+-- Expo push tokens, one row per device. Linked either to the Supabase user (email login) or,
+-- for phone/email + password logins (members.password), to that person's member rows.
 CREATE TABLE IF NOT EXISTS public.device_tokens (
     id            BIGSERIAL PRIMARY KEY,
-    auth_user_id  UUID        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    auth_user_id  UUID        REFERENCES auth.users(id) ON DELETE CASCADE,
+    member_ids    INTEGER[],
     expo_token    TEXT        NOT NULL UNIQUE,
     platform      TEXT        NOT NULL CHECK (platform IN ('ios', 'android')),
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_seen_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_device_tokens_user ON public.device_tokens (auth_user_id);
+-- (safe to re-run on a database that already has the older device_tokens table)
+ALTER TABLE public.device_tokens ALTER COLUMN auth_user_id DROP NOT NULL;
+ALTER TABLE public.device_tokens ADD COLUMN IF NOT EXISTS member_ids INTEGER[];
+CREATE INDEX IF NOT EXISTS idx_device_tokens_members ON public.device_tokens USING GIN (member_ids);
 
 ALTER TABLE public.idempotency_keys ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.device_tokens    ENABLE ROW LEVEL SECURITY;

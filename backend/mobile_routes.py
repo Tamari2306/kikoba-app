@@ -31,6 +31,12 @@ def _bearer_user():
     return g.bearer_payload["sub"]
 
 
+def _password_member_ids():
+    """Member ids for a phone/email+password login, or None for a Supabase login."""
+    p = g.get("bearer_payload") or {}
+    return [int(x) for x in p["mids"]] if p.get("kind") == "password" else None
+
+
 PREMIUM_ADDON = "sms_reminders"   # same key app.py uses; see premium_active() there
 
 
@@ -76,13 +82,25 @@ def init_mobile_routes(app):
             return _error(400, "VALIDATION", "platform must be ios or android")
         db = get_db()
         cur = get_cursor(db)
-        cur.execute(
-            """INSERT INTO device_tokens (auth_user_id, expo_token, platform)
-               VALUES (%s::uuid, %s, %s)
-               ON CONFLICT (expo_token) DO UPDATE
-                 SET auth_user_id = EXCLUDED.auth_user_id, platform = EXCLUDED.platform, last_seen_at = NOW()""",
-            (uid, token, platform),
-        )
+        mids = _password_member_ids()
+        if mids is not None:
+            cur.execute(
+                """INSERT INTO device_tokens (auth_user_id, member_ids, expo_token, platform)
+                   VALUES (NULL, %s, %s, %s)
+                   ON CONFLICT (expo_token) DO UPDATE
+                     SET auth_user_id = NULL, member_ids = EXCLUDED.member_ids,
+                         platform = EXCLUDED.platform, last_seen_at = NOW()""",
+                (mids, token, platform),
+            )
+        else:
+            cur.execute(
+                """INSERT INTO device_tokens (auth_user_id, expo_token, platform)
+                   VALUES (%s::uuid, %s, %s)
+                   ON CONFLICT (expo_token) DO UPDATE
+                     SET auth_user_id = EXCLUDED.auth_user_id, member_ids = NULL,
+                         platform = EXCLUDED.platform, last_seen_at = NOW()""",
+                (uid, token, platform),
+            )
         db.commit()
         cur.close()
         return jsonify({"status": "success"})
@@ -95,7 +113,11 @@ def init_mobile_routes(app):
         token = str((request.get_json(silent=True) or {}).get("token") or "").strip()
         db = get_db()
         cur = get_cursor(db)
-        cur.execute("DELETE FROM device_tokens WHERE expo_token = %s AND auth_user_id = %s::uuid", (token, uid))
+        mids = _password_member_ids()
+        if mids is not None:
+            cur.execute("DELETE FROM device_tokens WHERE expo_token = %s AND member_ids && %s::int[]", (token, mids))
+        else:
+            cur.execute("DELETE FROM device_tokens WHERE expo_token = %s AND auth_user_id = %s::uuid", (token, uid))
         removed = cur.rowcount
         db.commit()
         cur.close()
@@ -151,13 +173,15 @@ def init_mobile_routes(app):
                 return _error(409, "SOLE_ADMIN", "Make another member admin before deleting your account", groups=blocked)
 
             ids = [m["member_id"] for m in memberships]
-            cur.execute(
-                """UPDATE members
+            mids = _password_member_ids()
+            anonymise = """UPDATE members
                    SET name = 'Mwanachama aliyefutwa #' || id, phone = NULL, email = NULL, password = NULL,
                        user_id = NULL, is_active = 0
-                   WHERE user_id = %s::uuid OR id = ANY(%s)""",
-                (uid, ids),
-            )
+                   WHERE """
+            if mids is not None:
+                cur.execute(anonymise + "id = ANY(%s)", (sorted(set(ids) | set(mids)),))
+            else:
+                cur.execute(anonymise + "user_id = %s::uuid OR id = ANY(%s)", (uid, ids))
             for m in memberships:
                 cur.execute(
                     """INSERT INTO audit_log (group_id, actor_id, actor_name, actor_role, action, summary)
@@ -165,9 +189,12 @@ def init_mobile_routes(app):
                     (m["group_id"], m["member_id"], f"Mwanachama aliyefutwa #{m['member_id']}", m["role"],
                      "A member deleted their Loopay account. Their records are kept; their name and contacts were removed."),
                 )
-            cur.execute("DELETE FROM device_tokens WHERE auth_user_id = %s::uuid", (uid,))
-            # Remove the Supabase login itself (backend connects as the database owner).
-            cur.execute("DELETE FROM auth.users WHERE id = %s::uuid", (uid,))
+            if mids is not None:
+                cur.execute("DELETE FROM device_tokens WHERE member_ids && %s::int[]", (mids,))
+            else:
+                cur.execute("DELETE FROM device_tokens WHERE auth_user_id = %s::uuid", (uid,))
+                # Remove the Supabase login itself (backend connects as the database owner).
+                cur.execute("DELETE FROM auth.users WHERE id = %s::uuid", (uid,))
             db.commit()
         except Exception as e:
             db.rollback()
@@ -220,7 +247,7 @@ def init_member_contact_routes(app):
         """
         Admin: read / set a member's login email (members.email). A member signs up in the app with
         this email and is linked to their member record automatically. Not money data; audited.
-        GET -> {"id","name","phone","email","linked"}   PUT {"email": "..." | ""}
+        GET -> {"id","name","phone","email","linked","has_password"}   PUT {"email": "..." | ""}
         """
         if session.get("role") != "admin":
             return _error(403, "FORBIDDEN", "Admin access required")
@@ -229,7 +256,7 @@ def init_member_contact_routes(app):
             return _error(400, "NO_GROUP", "No group selected")
         db = get_db()
         cur = get_cursor(db)
-        cur.execute("SELECT id, name, phone, email, user_id, is_system FROM members WHERE id = %s AND group_id = %s",
+        cur.execute("SELECT id, name, phone, email, user_id, is_system, (password IS NOT NULL) AS has_password FROM members WHERE id = %s AND group_id = %s",
                     (member_id, group_id))
         m = cur.fetchone()
         if not m or m["is_system"]:
@@ -238,7 +265,7 @@ def init_member_contact_routes(app):
         if request.method == "GET":
             cur.close()
             return jsonify({"id": m["id"], "name": m["name"], "phone": m["phone"], "email": m["email"],
-                            "linked": m["user_id"] is not None})
+                            "linked": m["user_id"] is not None, "has_password": bool(m["has_password"])})
         email = str((request.get_json(silent=True) or {}).get("email") or "").strip().lower()
         if email and not EMAIL_RE.match(email):
             cur.close()

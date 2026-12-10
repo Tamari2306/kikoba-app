@@ -1,6 +1,6 @@
 # Deploying branch `mobile-api` (Stage 2)
 
-Status: built and tested against loopay-dev (71 backend tests + every web page checked).
+Status: built and tested against loopay-dev (76 backend tests + every web page checked).
 **Nothing has been run on the live database or deployed.** Do these in order when you are ready.
 
 ## Why deploy soon: a live security hole is fixed here
@@ -15,6 +15,7 @@ This branch verifies every token properly.
 | `SUPABASE_URL` | `https://aefnrdcgbxtrllverqpe.supabase.co` | **Required** (already set: the login page uses it). Login tokens are now checked against its public keys. |
 | `SECRET_KEY` | a long random string | **Required**. If it is missing the app falls back to `dev-key-123` and web cookies can be forged. Check it exists. |
 | `OWNER_TOKEN` | your existing owner token | **Required**. Owner pages now refuse everyone when it is missing (before: open to anyone). |
+| `LOOPAY_TOKEN_SECRET` | a long random string (at least 32 characters; never reuse SECRET_KEY) | **Required for the app.** Signs app logins for members who sign in with phone + password. Changing it signs everyone out of the app. |
 | `SUPABASE_JWT_SECRET` | – | Not needed (your project uses ECC keys). Leave as is. |
 | `APP_MIN_VERSION` | `1.0.0` | Optional. Oldest app version allowed (force update). |
 | `APP_LATEST_VERSION` | `1.0.0` | Optional. Newest version (soft "please update"). |
@@ -29,7 +30,7 @@ This branch verifies every token properly.
 ## 2. SQL on the live database (Supabase → kikoba-app → SQL Editor), BEFORE deploying
 All three are purely additive (new columns / new tables; no data changes). Run each file's contents:
 1. `dev/sql/001_expenses_void_columns.sql`: fixes the Expenses page/API, which crashes on live today.
-2. `dev/sql/002_mobile_tables.sql`: `idempotency_keys` and `device_tokens`.
+2. `dev/sql/002_mobile_tables.sql`: `idempotency_keys` and `device_tokens` (phones of email accounts and of phone+password logins).
 3. `dev/sql/003_balance_check_statements.sql`: M-Koba statements attached to Money Checks.
 
 ## 3. Supabase Auth setting to confirm (kikoba-app → Authentication → Sign In / Providers → Email)

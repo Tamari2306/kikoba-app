@@ -17,6 +17,7 @@ from flask import g, jsonify, request, session
 from flask.sessions import SecureCookieSessionInterface
 
 from db import get_cursor, get_db
+import password_login
 from jwt_verify import InvalidToken, verify
 
 
@@ -104,13 +105,22 @@ def _bearer_before_request():
     g.bearer_auth = True
     session.clear()  # ignore any cookie session that came along
     token = header[7:].strip()
-    try:
-        payload = verify(token)
-    except InvalidToken:
-        return _error(401, "UNAUTHENTICATED", "Authentication required")
-
     db = get_db()
-    memberships = find_memberships(db, payload)
+    if password_login.is_password_token(token):
+        # Phone/email + password login (members.password, same as the web app)
+        try:
+            payload = password_login.verify(token)
+        except password_login.InvalidPasswordToken:
+            return _error(401, "UNAUTHENTICATED", "Authentication required")
+        memberships = password_login.memberships(db, payload)
+        if memberships is None:  # password changed or member deactivated since login
+            return _error(401, "UNAUTHENTICATED", "Please sign in again")
+    else:
+        try:
+            payload = verify(token)
+        except InvalidToken:
+            return _error(401, "UNAUTHENTICATED", "Authentication required")
+        memberships = find_memberships(db, payload)
     g.bearer_payload = payload
     g.bearer_memberships = memberships
 
