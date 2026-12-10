@@ -303,3 +303,31 @@ def test_contribution_sends_receipt_to_member_and_leaders(client, asha, users, s
     assert neema_id in ids and asha_id not in ids   # the member gets it; the person who recorded it does not
     leaders = {r["id"] for r in sql("SELECT id FROM members WHERE group_id = 1 AND role IN ('admin','treasurer') AND is_active = 1")}
     assert (leaders - {asha_id}) <= set(ids)
+
+
+def test_jamii_policy_return_or_keep(client, asha, sql):
+    """'return': Jamii comes back (minus the share spent) and counts in savings; 'keep': it is a group fund."""
+    sql("UPDATE groups SET profits_unlocked = 1 WHERE id = 1")
+    sql("DELETE FROM settings WHERE group_id = 1 AND key = 'jamii_policy'")
+    try:
+        legacy = client.get("/api/profits/summary", headers=asha).get_json()
+        for r in legacy["breakdown"]:  # no setting chosen: original rule, full Jamii counted
+            assert r["jamii_returned"] == round(r["jamii"])
+        assert client.post("/api/settings", json={"jamii_policy": "return"}, headers=asha).status_code == 200
+        ret = client.get("/api/profits/summary", headers=asha).get_json()
+        assert ret["jamii_policy"] == "return" and ret["jamii_group_fund"] == 0
+        for r in ret["breakdown"]:
+            assert abs(r["savings"] - (r["hisa_anzia"] + r["hisa_contributed"] + r["jamii_returned"])) < 1
+            assert r["jamii_returned"] <= r["jamii"] + 0.5
+            assert abs(r["total_payout"] - (r["savings"] + r["profit_share"] - r["loan_balance_due"] - r["penalties_due"])) < 1
+        assert client.post("/api/settings", json={"jamii_policy": "keep"}, headers=asha).status_code == 200
+        keep = client.get("/api/profits/summary", headers=asha).get_json()
+        assert keep["jamii_policy"] == "keep" and keep["jamii_group_fund"] == round(keep["jamii_collected"] - keep["jamii_spent"])
+        for r in keep["breakdown"]:
+            assert r["jamii_returned"] == 0 and r["debt_from_jamii"] == 0
+            assert abs(r["savings"] - (r["hisa_anzia"] + r["hisa_contributed"])) < 1
+        # nonsense values are ignored
+        client.post("/api/settings", json={"jamii_policy": "steal"}, headers=asha)
+        assert client.get("/api/settings", headers=asha).get_json()["jamii_policy"] == "keep"
+    finally:
+        sql("DELETE FROM settings WHERE group_id = 1 AND key = 'jamii_policy'")

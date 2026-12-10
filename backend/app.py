@@ -1364,6 +1364,7 @@ def handle_settings():
         ('leadership_pay_amount', data.get('leadership_pay_amount')),
         ('jamii_amount', data.get('jamii_amount')),
         ('jamii_frequency', data.get('jamii_frequency')),
+        ('jamii_policy', data.get('jamii_policy') if data.get('jamii_policy') in ('return', 'keep') else None),
         ('cycle_start_date', data.get('cycle_start_date')),
         ('cycle_end_date', data.get('cycle_end_date')),
         ('hisa_unit_price', data.get('hisa_unit_price')),
@@ -5135,6 +5136,25 @@ def compute_profit_distribution(db, group_id):
     )
     members = cursor.fetchall()
 
+    # Jamii: returned to members (minus their share of what the group spent from it), or a group fund.
+    _jp_raw = str(get_group_settings(db, group_id).get("jamii_policy") or "").strip()
+    jamii_policy = "keep" if _jp_raw == "keep" else "return"
+    # Groups that never chose a policy keep the original calculation (full Jamii counted),
+    # so live numbers do not move until an admin picks a setting.
+    jamii_policy_chosen = _jp_raw in ("return", "keep")
+    cursor.execute(
+        """SELECT COALESCE(SUM(CASE WHEN type = 'jamii' THEN amount END), 0) AS collected,
+                  COALESCE(-SUM(CASE WHEN type = 'jamii_deduction' THEN amount END), 0) AS spent
+           FROM contributions WHERE group_id = %s""",
+        (group_id,)
+    )
+    jrow = cursor.fetchone()
+    jamii_collected = float(jrow["collected"] or 0)
+    jamii_spent = max(float(jrow["spent"] or 0), 0)
+    jamii_left_ratio = max(0.0, (jamii_collected - jamii_spent) / jamii_collected) if jamii_collected > 0 else 0.0
+    if not jamii_policy_chosen:
+        jamii_left_ratio = 1.0
+
     # PASS 1: per member savings, debts, and units AFTER debts
     rows = []
     for m in members:
@@ -5156,7 +5176,9 @@ def compute_profit_distribution(db, group_id):
         by_type = {r_["type"]: float(r_["total"] or 0) for r_ in cursor.fetchall()}
         hisa_anzia_amt = by_type.get("hisa anzia", 0)
         jamii_amt = by_type.get("jamii", 0)
-        total_savings_member = hisa_anzia_amt + by_type.get("hisa", 0) + jamii_amt
+        jamii_back = round(jamii_amt * jamii_left_ratio) if jamii_policy == "return" else 0
+        # "Akiba Yangu": the savings that belong to the member and come back to them
+        total_savings_member = hisa_anzia_amt + hisa_contributed + jamii_back
 
         cursor.execute(
             "SELECT SUM(principal) FROM loans WHERE member_id = %s AND group_id = %s",
@@ -5179,12 +5201,13 @@ def compute_profit_distribution(db, group_id):
         total_penalties_due = get_total_penalties_due_for_member(member_id, db, group_id)
 
         calc = profit_units_after_debts(
-            hisa_contributed, hisa_anzia_amt, jamii_amt,
+            hisa_contributed, hisa_anzia_amt, jamii_back,
             remaining_loan_balance, total_penalties_due, unit_price
         )
         rows.append({
             "m": m, "hisa_contributed": hisa_contributed, "unit_price": unit_price,
             "savings": total_savings_member, "hisa_anzia": hisa_anzia_amt, "jamii": jamii_amt,
+            "jamii_back": jamii_back,
             "loan": remaining_loan_balance,
             "pen": total_penalties_due, **calc
         })
@@ -5215,6 +5238,7 @@ def compute_profit_distribution(db, group_id):
             "hisa_anzia": r["hisa_anzia"],
             "hisa_contributed": r["hisa_contributed"],
             "jamii": r["jamii"],
+            "jamii_returned": r["jamii_back"],
             "net_savings": r["net_savings"],
             "qualifying_hisa": r["qualifying"],
             "debt_from_hisa": r["debt_from_hisa"],
@@ -5238,6 +5262,10 @@ def compute_profit_distribution(db, group_id):
         "leadership_pay_amount": profit_data["leadership_pay_amount"],
         "gross_distributable_pool": profit_data["gross_distributable_pool"],
         "net_profit_to_distribute": net_profit,
+        "jamii_policy": jamii_policy,
+        "jamii_collected": jamii_collected,
+        "jamii_spent": jamii_spent,
+        "jamii_group_fund": round(jamii_collected - jamii_spent) if jamii_policy == "keep" else 0,
         "total_hisa_units": round(total_units, 2),
         "profit_per_unit": round(profit_per_unit, 2),
         "breakdown": results
@@ -5293,7 +5321,8 @@ def build_profit_pdf(group_name, d, generated_at):
     el += [t, Spacer(1, 8)]
 
     el.append(Paragraph(
-        "<b>How it works.</b> Total Savings = Hisa Anzia + Hisa + Jamii. "
+        "<b>How it works.</b> Total Savings = Hisa Anzia + Hisa + Jamii (Jamii only when the group returns it; "
+        "if the group spent part of it, each member gets back their share of what is left). "
         "Net Savings = Total Savings - Loans - Penalties still owed. "
         "Debts (loans + penalties still owed) are paid from Hisa first, then Hisa Anzia, then Jamii. "
         "Only the Hisa left after paying debts earns profit; Hisa Anzia and Jamii never do. The net profit is shared equally per Hisa unit. "
@@ -6475,7 +6504,7 @@ _AUDITED = {
 _AUDITED_SETTINGS = [
     'group_name', 'interest_rate', 'daily_penalty_amount', 'leadership_pay_amount',
     'mercy_enabled', 'mercy_forgive_percent', 'mercy_half_percent', 'mercy_half_rate_percent',
-    'cycle_start_date', 'cycle_end_date', 'hisa_unit_price',
+    'cycle_start_date', 'cycle_end_date', 'hisa_unit_price', 'jamii_policy',
     'loan_tier1_amount', 'loan_tier1_months', 'loan_tier2_amount', 'loan_tier2_months',
     'loan_tier3_amount', 'loan_tier3_months', 'loan_tier4_amount', 'loan_tier4_months',
     'loan_tier5_amount', 'loan_tier5_months',
