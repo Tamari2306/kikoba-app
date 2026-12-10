@@ -130,19 +130,22 @@ def test_full_report(client, asha):
     assert rows and {"member_name", "total_savings", "remaining_loans", "total_penalties", "net_contribution_position"} <= set(rows[0])
 
 
-def test_profits_follow_net_savings_rule(client, asha, sql):
-    """Tamar's rule: only Hisa left after loans + penalties earns profit; payout may be negative."""
+def test_profits_follow_debts_first_rule(client, asha, sql):
+    """Tamar's rule: debts paid from Hisa, then Hisa Anzia, then Jamii; only Hisa left earns profit."""
     sql("UPDATE groups SET profits_unlocked = 1 WHERE id = 1")
     try:
         body = client.get("/api/profits/summary", headers=asha).get_json()
         rows = {r["member_name"]: r for r in body["breakdown"]}
         for r in rows.values():
             assert {"hisa_anzia", "hisa_contributed", "jamii", "net_savings", "units_lost_to_debt"} <= set(r)
-            # qualifying Hisa never exceeds what is left after debts
-            unit = 5000
-            assert r["hisa_units"] * unit <= max(r["net_savings"], 0) + 1
+            # debts come out of Hisa first; only the Hisa left earns profit
+            debts = r["loan_balance_due"] + r["penalties_due"]
+            assert abs(r["qualifying_hisa"] - max(r["hisa_contributed"] - debts, 0)) < 1
+            covered = r["debt_from_hisa"] + r["debt_from_hisa_anzia"] + r["debt_from_jamii"] + r["debt_uncovered"]
+            assert abs(covered - debts) < 1
         rehema = rows["Rehema Ally"]  # 1,000,000 loan, 600,000 still owed in the seed
-        assert rehema["net_savings"] < rehema["hisa_contributed"]
+        assert rehema["debt_from_hisa"] == rehema["hisa_contributed"]  # all her Hisa went to the debt
+        assert rehema["hisa_units"] == 0
         assert rehema["units_lost_to_debt"] > 0
         assert rehema["total_payout"] < 0  # owes the group more than she has saved
         pdf = client.get("/profits/download", headers=asha)
@@ -193,3 +196,59 @@ def test_money_check_statement_upload_and_view(client, asha, neema, sql):
     bad = client.post(f"/api/reconciliation/{check_id}/statement", headers=asha,
                       data={"file": (BytesIO(b"MZ"), "virus.exe", "application/x-msdownload")}, content_type="multipart/form-data")
     assert bad.status_code in (400, 409)
+
+
+def test_debts_first_rule_order():
+    from app import profit_units_after_debts as rule
+    # Hisa covers the debt: what is left of Hisa earns profit
+    r = rule(100000, 50000, 20000, 30000, 0, 5000)
+    assert (r["debt_from_hisa"], r["debt_from_hisa_anzia"], r["debt_from_jamii"]) == (30000, 0, 0)
+    assert r["qualifying"] == 70000 and r["units"] == 14
+    # Hisa is not enough: Hisa Anzia next, then Jamii; no units at all
+    r = rule(100000, 50000, 20000, 130000, 10000, 5000)
+    assert (r["debt_from_hisa"], r["debt_from_hisa_anzia"], r["debt_from_jamii"], r["debt_uncovered"]) == (100000, 40000, 0, 0)
+    assert r["units"] == 0
+    r = rule(100000, 50000, 20000, 200000, 0, 5000)
+    assert (r["debt_from_jamii"], r["debt_uncovered"]) == (20000, 30000)
+    # no debts: all Hisa earns
+    assert rule(25000, 10000, 5000, 0, 0, 5000)["units"] == 5
+
+
+def test_repayment_with_chosen_date_is_logged(client, asha, sql):
+    loan = sql("SELECT id FROM loans WHERE group_id = 1 AND status <> 'Cleared' ORDER BY id LIMIT 1")[0]["id"]
+    r = post(client, asha, "/api/rejesho", {"loan_id": loan, "amount": 7000, "date": "2026-11-03"}, "flow-r-date")
+    assert r.status_code == 200
+    row = sql("SELECT date FROM rejesho WHERE loan_id = %s AND amount = 7000 ORDER BY id DESC LIMIT 1", (loan,))[0]
+    assert row["date"] == "2026-11-03"
+    log = sql("SELECT summary, created_at FROM audit_log WHERE group_id = 1 AND action = 'add_rejesho' ORDER BY id DESC LIMIT 1")[0]
+    assert "paid on 2026-11-03" in log["summary"] and log["created_at"] is not None
+    assert post(client, asha, "/api/rejesho", {"loan_id": loan, "amount": 7000, "date": "2099-01-01"}, "flow-r-future").status_code == 400
+    assert post(client, asha, "/api/rejesho", {"loan_id": loan, "amount": 7000, "date": "03/11/2026"}, "flow-r-bad").status_code == 400
+
+
+def test_money_out_notifies_members_once(client, asha, users, sql, monkeypatch):
+    import mobile_routes
+    import push
+
+    sent = []
+
+    class Resp:
+        def json(self):
+            return {"data": [{"status": "ok"}]}
+
+    monkeypatch.setattr(mobile_routes, "PUSH_IN_BACKGROUND", False)
+    monkeypatch.setattr(push.requests, "post", lambda url, json=None, headers=None, timeout=None: sent.append(json) or Resp())
+    sql("UPDATE members SET user_id = %s WHERE email = 'neema.dev@example.com' AND group_id = 1", (users["neema"],))
+    sql("INSERT INTO device_tokens (auth_user_id, expo_token, platform) VALUES (%s, 'ExponentPushToken[moneyout1234567]', 'android') ON CONFLICT DO NOTHING", (users["neema"],))
+    try:
+        r = post(client, asha, "/api/loans", {"member_id": 5, "principal": 200000}, "flow-push-loan")
+        assert r.status_code == 200
+        msgs = [m for batch in sent for m in batch]
+        assert any(m["title"] == "Mkopo umetolewa" and "TZS 200,000" in m["body"] for m in msgs)
+        n = len(sent)
+        post(client, asha, "/api/loans", {"member_id": 5, "principal": 200000}, "flow-push-loan")  # retry
+        assert len(sent) == n  # a replayed request never notifies twice
+        post(client, asha, "/api/contributions", {"member_id": 4, "type": "hisa", "amount": 5000, "transaction_date": "2026-11-18"}, "flow-push-c")
+        assert len(sent) == n  # money coming in does not notify everyone
+    finally:
+        sql("DELETE FROM device_tokens WHERE expo_token = 'ExponentPushToken[moneyout1234567]'")

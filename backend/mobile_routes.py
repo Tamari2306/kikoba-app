@@ -293,7 +293,7 @@ def init_statement_routes(app):
             """INSERT INTO audit_log (group_id, actor_id, actor_name, actor_role, action, summary)
                VALUES (%s, %s, %s, %s, 'attach_statement', %s)""",
             (group_id, session.get("member_id"), session.get("member_name"), session.get("role"),
-             f"Attached the M-Koba statement '{name}' to money check #{check_id}"),
+             f"Attached the statement '{name}' to money check #{check_id}"),
         )
         db.commit()
         cur.close()
@@ -333,3 +333,108 @@ def init_statement_routes(app):
         rows = [dict(r) for r in cur.fetchall()]
         cur.close()
         return jsonify({"statements": rows})
+
+
+# ---------------------------------------------------------------- money-out notifications
+MONEY_OUT_ENDPOINTS = ("add_loan", "expenses_add", "record_jamii_deduction")
+PUSH_IN_BACKGROUND = True   # tests switch this off to run the send inline
+
+
+def _tzs_text(v):
+    try:
+        return f"TZS {float(v):,.0f}"
+    except (TypeError, ValueError):
+        return "TZS ?"
+
+
+def _money_out_message(cur, endpoint, body, group_id):
+    """(title, body, data) in Swahili for a successful money-out action, or None."""
+    if endpoint == "add_loan":
+        cur.execute("SELECT name FROM members WHERE id = %s AND group_id = %s", (body.get("member_id"), group_id))
+        m = cur.fetchone()
+        who = m["name"] if m else "mwanachama"
+        return ("Mkopo umetolewa",
+                f"{_tzs_text(body.get('principal'))} imetolewa kama mkopo kwa {who}.",
+                {"type": "money_out", "kind": "loan", "url": "/activity"})
+    if endpoint == "expenses_add":
+        to = str(body.get("paid_to") or "").strip()
+        what = str(body.get("description") or body.get("category") or "").strip()
+        detail = " · ".join(x for x in (to, what) if x)[:120]
+        return ("Pesa imetoka: matumizi",
+                f"{_tzs_text(body.get('amount'))} imetumika" + (f" ({detail})." if detail else "."),
+                {"type": "money_out", "kind": "expense", "url": "/activity"})
+    if endpoint == "record_jamii_deduction":
+        return ("Pesa imetoka: Jamii",
+                f"{_tzs_text(body.get('amount'))} imetolewa kutoka mfuko wa Jamii.",
+                {"type": "money_out", "kind": "jamii", "url": "/activity"})
+    return None
+
+
+def _send_in_background(dsn, member_ids, title, text, data):
+    """
+    Runs in its own thread with its OWN short-lived connection: the request's pool is a
+    SimpleConnectionPool, which must not be shared across threads.
+    """
+    from push import send_push
+
+    conn = None
+    try:
+        if dsn.startswith("postgres://"):
+            dsn = dsn.replace("postgres://", "postgresql://", 1)
+        conn = psycopg2.connect(dsn, connect_timeout=10)
+        send_push(conn, member_ids, title, text, data)
+        conn.commit()
+    except Exception as e:  # never let a notification failure surface anywhere
+        print(f"money-out push failed: {e}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def init_money_out_push(app):
+    """
+    After money leaves the group (loan issued, expense, Jamii deduction) and the action
+    succeeded, every active member with the app gets a push notification. Works for actions
+    recorded on the web too. Replays of the same Idempotency-Key never notify twice.
+    Push via Expo is free; members without the app get nothing (no SMS).
+    """
+    import threading
+
+    @app.after_request
+    def _money_out_push(response):
+        try:
+            if (request.method != "POST" or request.endpoint not in MONEY_OUT_ENDPOINTS
+                    or response.status_code >= 400 or response.headers.get("Idempotent-Replayed")):
+                return response
+            group_id = session.get("group_id")
+            if not group_id:
+                return response
+            db = get_db()
+            cur = get_cursor(db)
+            msg = _money_out_message(cur, request.endpoint, request.get_json(silent=True) or {}, group_id)
+            cur.execute(
+                "SELECT id FROM members WHERE group_id = %s AND COALESCE(is_active, 1) = 1 AND COALESCE(is_system, 0) = 0",
+                (group_id,),
+            )
+            member_ids = [r["id"] for r in cur.fetchall()]
+            cur.close()
+            if not msg or not member_ids:
+                return response
+            title, text, data = msg
+            if PUSH_IN_BACKGROUND:
+                dsn = current_app.config.get("DATABASE_URL") or os.environ.get("DATABASE_URL", "")
+                threading.Thread(target=_send_in_background, args=(dsn, member_ids, title, text, data), daemon=True).start()
+            else:
+                from push import send_push
+                send_push(db, member_ids, title, text, data)
+                db.commit()
+        except Exception as e:
+            print(f"money-out push error: {e}")
+            try:
+                get_db().rollback()
+            except Exception:
+                pass
+        return response

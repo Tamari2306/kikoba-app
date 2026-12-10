@@ -65,13 +65,14 @@ init_db_app(app)
 
 # ── Loopay mobile app (additive): Bearer auth, /api/me, devices, app-config, account delete ──
 from mobile_auth import init_mobile_auth
-from mobile_routes import init_member_contact_routes, init_mobile_routes, init_profit_routes, init_statement_routes
+from mobile_routes import init_member_contact_routes, init_mobile_routes, init_money_out_push, init_profit_routes, init_statement_routes
 from idempotency import idempotent
 init_mobile_auth(app)
 init_mobile_routes(app)
 init_profit_routes(app)
 init_member_contact_routes(app)
 init_statement_routes(app)
+init_money_out_push(app)
 
 # Create upload folder
 UPLOAD_FOLDER = app.config['UPLOAD_FOLDER']
@@ -4506,10 +4507,24 @@ def add_rejesho():
         return jsonify({"error": "Loan not found in this group"}), 404
 
     today_str = datetime.now().strftime("%Y-%m-%d")
+    # Optional: the day the member actually paid (YYYY-MM-DD, not in the future).
+    # The exact time the entry was made is kept in the audit log.
+    paid_on = (data.get("date") or "").strip() if isinstance(data.get("date"), str) else ""
+    if paid_on:
+        try:
+            datetime.strptime(paid_on, "%Y-%m-%d")
+        except ValueError:
+            cursor.close()
+            return jsonify({"error": "Date must be YYYY-MM-DD"}), 400
+        if paid_on > (datetime.utcnow() + timedelta(hours=3)).strftime("%Y-%m-%d"):
+            cursor.close()
+            return jsonify({"error": "The payment date cannot be in the future"}), 400
+    else:
+        paid_on = today_str
 
     cursor.execute(
         "INSERT INTO rejesho (group_id, loan_id, amount, date) VALUES (%s, %s, %s, %s)",
-        (group_id, loan_id, amount, today_str)
+        (group_id, loan_id, amount, paid_on)
     )
     db.commit()
     cursor.close()
@@ -5051,20 +5066,36 @@ def profits_page():
         return render_template('profits_locked.html')
     return render_template('profits.html')
 
-def profit_units_after_debts(hisa_contributed, total_savings, loan_due, penalties_due, unit_price):
+def profit_units_after_debts(hisa_contributed, hisa_anzia, jamii, loan_due, penalties_due, unit_price):
     """
-    Net-savings rule for profit sharing.
+    Profit-sharing rule (Tamar, Dec 2026).
 
-    Net Savings = all savings (hisa anzia + hisa + jamii) - loans still due - penalties still due
-    Only Hisa can earn profit, and never more than what is left after debts:
-        qualifying amount = min(hisa contributed, Net Savings)   (never below 0)
+    All debts (loan balance + penalties still due) are paid out of the member's savings in this order:
+        1. Hisa   2. Hisa Anzia   3. Jamii
+    Only the Hisa left after step 1 earns profit:
+        qualifying amount = Hisa - debts   (never below 0)
         units             = qualifying amount / unit price
-    So Hisa bought while a loan or penalty is still unpaid earns nothing until the debt is cleared.
+    Hisa Anzia and Jamii never earn profit; they only cover debts Hisa could not.
     """
-    net_savings = total_savings - loan_due - penalties_due
-    qualifying = max(min(hisa_contributed, net_savings), 0)
+    hisa = max(hisa_contributed, 0)
+    rest = max(loan_due, 0) + max(penalties_due, 0)
+    from_hisa = min(hisa, rest)
+    rest -= from_hisa
+    from_anzia = min(max(hisa_anzia, 0), rest)
+    rest -= from_anzia
+    from_jamii = min(max(jamii, 0), rest)
+    rest -= from_jamii
+    qualifying = hisa - from_hisa
     units = qualifying / unit_price if unit_price > 0 else 0
-    return {"net_savings": net_savings, "qualifying": qualifying, "units": units}
+    return {
+        "net_savings": hisa + hisa_anzia + jamii - loan_due - penalties_due,
+        "qualifying": qualifying,
+        "units": units,
+        "debt_from_hisa": from_hisa,
+        "debt_from_hisa_anzia": from_anzia,
+        "debt_from_jamii": from_jamii,
+        "debt_uncovered": rest,
+    }
 
 
 def compute_profit_distribution(db, group_id):
@@ -5123,7 +5154,7 @@ def compute_profit_distribution(db, group_id):
         total_penalties_due = get_total_penalties_due_for_member(member_id, db, group_id)
 
         calc = profit_units_after_debts(
-            hisa_contributed, total_savings_member,
+            hisa_contributed, hisa_anzia_amt, jamii_amt,
             remaining_loan_balance, total_penalties_due, unit_price
         )
         rows.append({
@@ -5160,6 +5191,11 @@ def compute_profit_distribution(db, group_id):
             "hisa_contributed": r["hisa_contributed"],
             "jamii": r["jamii"],
             "net_savings": r["net_savings"],
+            "qualifying_hisa": r["qualifying"],
+            "debt_from_hisa": r["debt_from_hisa"],
+            "debt_from_hisa_anzia": r["debt_from_hisa_anzia"],
+            "debt_from_jamii": r["debt_from_jamii"],
+            "debt_uncovered": r["debt_uncovered"],
             "hisa_units": round(r["units"], 2),
             "units_lost_to_debt": round(
                 (r["hisa_contributed"] / r["unit_price"] if r["unit_price"] > 0 else 0) - r["units"], 2),
@@ -5234,8 +5270,8 @@ def build_profit_pdf(group_name, d, generated_at):
     el.append(Paragraph(
         "<b>How it works.</b> Total Savings = Hisa Anzia + Hisa + Jamii. "
         "Net Savings = Total Savings - Loans - Penalties still owed. "
-        "Only Hisa earns profit, and only up to the Net Savings left after debts, so Hisa bought while a loan or "
-        "penalty is unpaid earns nothing until the debt is cleared. The net profit is shared equally per Hisa unit. "
+        "Debts (loans + penalties still owed) are paid from Hisa first, then Hisa Anzia, then Jamii. "
+        "Only the Hisa left after paying debts earns profit; Hisa Anzia and Jamii never do. The net profit is shared equally per Hisa unit. "
         "Final Payout = Total Savings + Profit Share - Loans - Penalties. A negative amount in red is still owed to the group. "
         "<i>(-x.xx)</i> next to units shows units not counted because of debts.", small))
     el.append(Spacer(1, 8))
@@ -6408,6 +6444,7 @@ _AUDITED = {
     'edit_penalty', 'freeze_penalty', 'forgive_penalty_amount', 'add_penalty',
     'record_penalty_payment', 'record_jamii_deduction', 'add_loan',
     'set_member_role', 'toggle_member_active', 'handle_settings',
+    'add_rejesho',
 }
  
 _AUDITED_SETTINGS = [
@@ -6507,6 +6544,15 @@ def _audit_describe(db, cur, ep, method, args, group_id, body):
  
     if ep == 'record_jamii_deduction':
         return f"Recorded an expense (Jamii deduction) of {_tzs(body.get('amount'))}"
+
+    if ep == 'add_rejesho':
+        cur.execute("""SELECT m.name FROM loans l JOIN members m ON m.id = l.member_id
+                       WHERE l.id = %s AND l.group_id = %s""", (body.get('loan_id'), group_id))
+        r = cur.fetchone()
+        if not r:
+            return None
+        paid_on = body.get('date') or 'today'
+        return f"Recorded a rejesho payment of {_tzs(body.get('amount'))} from {r['name']} (loan #{body.get('loan_id')}), paid on {paid_on}"
  
     return None
  
