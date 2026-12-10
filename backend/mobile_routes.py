@@ -12,6 +12,8 @@ import re
 
 from flask import current_app, g, jsonify, request, session
 
+import psycopg2
+
 from db import get_cursor, get_db
 
 EXPO_TOKEN_RE = re.compile(r"^(Expo|Exponent)PushToken\[[A-Za-z0-9_\-]{10,}\]$")
@@ -227,3 +229,107 @@ def init_member_contact_routes(app):
         db.commit()
         cur.close()
         return jsonify({"status": "success"})
+
+
+STATEMENT_MAX_BYTES = 5 * 1024 * 1024
+STATEMENT_TYPES = {
+    "application/pdf": ".pdf", "image/jpeg": ".jpg", "image/png": ".png", "image/heic": ".heic",
+    "text/csv": ".csv", "application/vnd.ms-excel": ".xls",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+}
+
+
+def init_statement_routes(app):
+    """
+    M-Koba statements attached to a Money Check (balance_checks row):
+      POST /api/reconciliation/<check_id>/statement   treasurer/admin, multipart "file" (<= 5 MB)
+      GET  /api/reconciliation/<check_id>/statement   any member of the group: the file itself
+      GET  /api/reconciliation/statements             any member: which checks have a statement
+    One statement per check (a retried upload gets 409 STATEMENT_EXISTS). Stored in the database.
+    """
+    from io import BytesIO
+    from flask import send_file
+
+    def _check_in_group(cur, check_id, group_id):
+        cur.execute("SELECT id, as_of FROM balance_checks WHERE id = %s AND group_id = %s", (check_id, group_id))
+        return cur.fetchone()
+
+    @app.route("/api/reconciliation/<int:check_id>/statement", methods=["POST"])
+    def statement_upload(check_id):
+        if session.get("role") not in ("admin", "treasurer"):
+            return _error(403, "FORBIDDEN", "Treasurer or admin access required")
+        group_id = session.get("group_id")
+        if not group_id:
+            return _error(400, "NO_GROUP", "No group selected")
+        f = request.files.get("file")
+        if not f or not f.filename:
+            return _error(400, "VALIDATION", "Attach the statement file")
+        mime = (f.mimetype or "").lower()
+        if mime not in STATEMENT_TYPES:
+            return _error(400, "BAD_FILE_TYPE", "Upload a PDF, a photo (JPG/PNG) or a CSV/Excel export")
+        data = f.read(STATEMENT_MAX_BYTES + 1)
+        if not data:
+            return _error(400, "VALIDATION", "The file is empty")
+        if len(data) > STATEMENT_MAX_BYTES:
+            return _error(413, "FILE_TOO_BIG", "The statement must be 5 MB or smaller")
+        db = get_db()
+        cur = get_cursor(db)
+        if not _check_in_group(cur, check_id, group_id):
+            cur.close()
+            return _error(404, "NOT_FOUND", "Money check not found in this group")
+        cur.execute("SELECT id FROM balance_check_statements WHERE check_id = %s", (check_id,))
+        if cur.fetchone():
+            cur.close()
+            return _error(409, "STATEMENT_EXISTS", "This money check already has a statement")
+        name = re.sub(r"[^A-Za-z0-9._ -]", "_", f.filename)[:120]
+        cur.execute(
+            """INSERT INTO balance_check_statements
+                 (group_id, check_id, filename, mime_type, size_bytes, data, uploaded_by, uploaded_by_name)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+            (group_id, check_id, name, mime, len(data), psycopg2.Binary(data), session.get("member_id"), session.get("member_name")),
+        )
+        new_id = cur.fetchone()["id"]
+        cur.execute(
+            """INSERT INTO audit_log (group_id, actor_id, actor_name, actor_role, action, summary)
+               VALUES (%s, %s, %s, %s, 'attach_statement', %s)""",
+            (group_id, session.get("member_id"), session.get("member_name"), session.get("role"),
+             f"Attached the M-Koba statement '{name}' to money check #{check_id}"),
+        )
+        db.commit()
+        cur.close()
+        return jsonify({"status": "success", "id": new_id})
+
+    @app.route("/api/reconciliation/<int:check_id>/statement", methods=["GET"])
+    def statement_download(check_id):
+        if not session.get("role"):
+            return _error(401, "UNAUTHENTICATED", "Authentication required")
+        group_id = session.get("group_id")
+        if not group_id:
+            return _error(400, "NO_GROUP", "No group selected")
+        cur = get_cursor(get_db())
+        cur.execute(
+            "SELECT filename, mime_type, data FROM balance_check_statements WHERE check_id = %s AND group_id = %s",
+            (check_id, group_id),
+        )
+        row = cur.fetchone()
+        cur.close()
+        if not row:
+            return _error(404, "NOT_FOUND", "No statement for this money check")
+        return send_file(BytesIO(bytes(row["data"])), mimetype=row["mime_type"], as_attachment=True, download_name=row["filename"])
+
+    @app.route("/api/reconciliation/statements", methods=["GET"])
+    def statement_list():
+        if not session.get("role"):
+            return _error(401, "UNAUTHENTICATED", "Authentication required")
+        group_id = session.get("group_id")
+        if not group_id:
+            return _error(400, "NO_GROUP", "No group selected")
+        cur = get_cursor(get_db())
+        cur.execute(
+            """SELECT check_id, filename, mime_type, size_bytes, uploaded_by_name, created_at::text AS created_at
+               FROM balance_check_statements WHERE group_id = %s ORDER BY check_id DESC""",
+            (group_id,),
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
+        return jsonify({"statements": rows})

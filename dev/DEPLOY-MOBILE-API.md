@@ -1,6 +1,6 @@
 # Deploying branch `mobile-api` (Stage 2)
 
-Status: built and tested against loopay-dev (42 backend tests + every web page checked).
+Status: built and tested against loopay-dev (65 backend tests + every web page checked).
 **Nothing has been run on the live database or deployed.** Do these in order when you are ready.
 
 ## Why deploy soon: a live security hole is fixed here
@@ -23,9 +23,10 @@ This branch verifies every token properly.
 | `EXPO_ACCESS_TOKEN` | from expo.dev | Optional. Only if you enable "enhanced push security" in Expo. |
 
 ## 2. SQL on the live database (Supabase → kikoba-app → SQL Editor), BEFORE deploying
-Both are purely additive (new columns / new tables; no data changes). Run each file's contents:
+All three are purely additive (new columns / new tables; no data changes). Run each file's contents:
 1. `dev/sql/001_expenses_void_columns.sql`: fixes the Expenses page/API, which crashes on live today.
 2. `dev/sql/002_mobile_tables.sql`: `idempotency_keys` and `device_tokens`.
+3. `dev/sql/003_balance_check_statements.sql`: M-Koba statements attached to Money Checks.
 
 ## 3. Supabase Auth setting to confirm (kikoba-app → Authentication → Sign In / Providers → Email)
 **"Confirm email" must be ON.** Logins are linked to members by verified email/phone the first

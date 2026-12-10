@@ -173,3 +173,23 @@ def test_member_management(client, asha, neema, sql):
     # delete works only without records
     assert client.delete(f"/api/members/{mid}", headers=h("mm-del")).status_code == 200
     assert client.delete("/api/members/4", headers=h("mm-del2")).status_code == 400  # Juma has records
+
+
+def test_money_check_statement_upload_and_view(client, asha, neema, sql):
+    from io import BytesIO
+    r = post(client, asha, "/api/reconciliation/check", {"actual_balance": 300000, "statement_ref": "STMT-TEST"}, "flow-stmt-check")
+    check_id = r.get_json()["check"]["id"]
+    pdf = b"%PDF-1.4\n% fake M-Koba statement\n"
+    up = lambda h: client.post(f"/api/reconciliation/{check_id}/statement", headers=h,
+                               data={"file": (BytesIO(pdf), "mkoba-nov.pdf", "application/pdf")}, content_type="multipart/form-data")
+    assert up(neema).status_code == 403                      # members can't upload
+    first = up(asha)
+    assert first.status_code == 200
+    assert up(asha).get_json()["code"] == "STATEMENT_EXISTS"  # retry never stores twice
+    listed = client.get("/api/reconciliation/statements", headers=neema).get_json()["statements"]
+    assert any(s["check_id"] == check_id and s["filename"] == "mkoba-nov.pdf" for s in listed)
+    got = client.get(f"/api/reconciliation/{check_id}/statement", headers=neema)  # members can view
+    assert got.status_code == 200 and got.data == pdf
+    bad = client.post(f"/api/reconciliation/{check_id}/statement", headers=asha,
+                      data={"file": (BytesIO(b"MZ"), "virus.exe", "application/x-msdownload")}, content_type="multipart/form-data")
+    assert bad.status_code in (400, 409)
