@@ -174,3 +174,87 @@ def init_password_login(app):
             return jsonify({"error": "Wrong phone/email or password", "code": "BAD_CREDENTIALS"}), 401
         token, exp = issue([r["id"] for r in ok], [r["password"] for r in ok])
         return jsonify({"access_token": token, "expires_at": exp})
+
+
+# ── Create a group from the app (same steps as the web /signup + /create-group) ──────────────
+_SIGNUPS = {}
+MAX_SIGNUPS_PER_HOUR = 5
+
+
+def _client_ip():
+    fwd = request.headers.get("X-Forwarded-For", "")
+    return (fwd.split(",")[0].strip() if fwd else request.remote_addr) or "?"
+
+
+def init_group_signup(app, create_group_fn, first_bill_fn):
+    """POST /api/auth/register-group {name, phone, email?, password, group_name}
+    -> {access_token, expires_at, group_id}. The new person becomes the group's admin."""
+    import re
+    from werkzeug.security import generate_password_hash
+
+    email_re = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+    @app.route("/api/auth/register-group", methods=["POST"])
+    def register_group():
+        if not _secret():
+            return jsonify({"error": "Phone login is not configured on the server", "code": "NOT_CONFIGURED"}), 503
+        b = request.get_json(silent=True) or {}
+        name = str(b.get("name") or "").strip()
+        phone = str(b.get("phone") or "").strip().replace(" ", "").replace("-", "")
+        email = str(b.get("email") or "").strip().lower()
+        password = str(b.get("password") or "")
+        group_name = str(b.get("group_name") or "").strip()
+        digits = phone.replace(" ", "").replace("-", "").lstrip("+")
+        if len(name) < 2 or len(name) > 80:
+            return jsonify({"error": "Enter your full name", "code": "VALIDATION", "field": "name"}), 400
+        if not digits.isdigit() or not 9 <= len(digits) <= 13:
+            return jsonify({"error": "Enter a valid phone number", "code": "VALIDATION", "field": "phone"}), 400
+        if email and not email_re.match(email):
+            return jsonify({"error": "Enter a valid email or leave it empty", "code": "VALIDATION", "field": "email"}), 400
+        if len(password) < 6:
+            return jsonify({"error": "Password must be at least 6 characters", "code": "VALIDATION", "field": "password"}), 400
+        if len(group_name) < 2 or len(group_name) > 80:
+            return jsonify({"error": "Group name is required", "code": "VALIDATION", "field": "group_name"}), 400
+
+        db = get_db()
+        cur = get_cursor(db)
+        # Double tap / retry: same admin phone + same group name in the last 15 minutes -> same group.
+        cur.execute(
+            """SELECT m.id, m.password, g.id AS group_id FROM members m JOIN groups g ON g.id = m.group_id
+               WHERE m.phone = ANY(%s::text[]) AND m.role = 'admin' AND lower(g.name) = lower(%s)
+                 AND g.created_at > CURRENT_TIMESTAMP - INTERVAL '15 minutes' AND m.password IS NOT NULL""",
+            (phone_variants(phone), group_name),
+        )
+        again = [r for r in cur.fetchall() if check_password_hash(r["password"], password)]
+        if again:
+            group_id = again[0]["group_id"]
+        else:
+            ip = _client_ip()
+            now = time.time()
+            with _FAILS_LOCK:
+                recent = [t for t in _SIGNUPS.get(ip, []) if now - t < 3600]
+                if len(recent) >= MAX_SIGNUPS_PER_HOUR:
+                    cur.close()
+                    return jsonify({"error": "Too many new groups from this connection. Try again later.", "code": "TOO_MANY_ATTEMPTS"}), 429
+                _SIGNUPS[ip] = recent + [now]
+            try:
+                cur.execute(
+                    """INSERT INTO members (name, phone, email, password, is_system, role, is_active, joined_date)
+                       VALUES (%s, %s, %s, %s, 0, 'admin', 1, CURRENT_DATE) RETURNING id""",
+                    (name, phone, email or None, generate_password_hash(password)),
+                )
+                admin_id = cur.fetchone()["id"]
+                group_id = create_group_fn(db, group_name, admin_id)  # commits member + group + settings
+            except Exception:
+                db.rollback()
+                cur.close()
+                return jsonify({"error": "Unable to create the group. Please try again.", "code": "SERVER"}), 500
+            try:
+                first_bill_fn(db, group_id)
+            except Exception:
+                db.rollback()  # the web flow also carries on without the first bill
+
+        rows = [r for r in _rows_for(cur, phone) if check_password_hash(r["password"], password)]
+        cur.close()
+        token, exp = issue([r["id"] for r in rows], [r["password"] for r in rows])
+        return jsonify({"access_token": token, "expires_at": exp, "group_id": group_id}), 201

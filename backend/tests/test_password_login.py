@@ -62,3 +62,35 @@ def test_password_login_device_gets_pushes(client, sql):
         assert client.post("/api/devices/unregister", json={"token": t}, headers=h).get_json()["removed"] == 1
     finally:
         sql("DELETE FROM device_tokens WHERE expo_token = %s", (t,))
+
+
+def test_register_group_from_the_app(client, sql):
+    body = {"name": "Zawadi Test", "phone": "0711 000 999", "password": "zawadi-pass-1", "group_name": "Kikundi cha Majaribio X"}
+    try:
+        # bad input is refused with the field name
+        assert client.post("/api/auth/register-group", json={**body, "password": "123"}).get_json()["field"] == "password"
+        assert client.post("/api/auth/register-group", json={**body, "phone": "12ab"}).get_json()["field"] == "phone"
+        assert client.post("/api/auth/register-group", json={**body, "email": "not-an-email"}).get_json()["field"] == "email"
+
+        r = client.post("/api/auth/register-group", json=body)
+        assert r.status_code == 201, r.get_json()
+        out = r.get_json()
+        gid = out["group_id"]
+        h = {"Authorization": f"Bearer {out['access_token']}", "X-Group-Id": str(gid)}
+        me = client.get("/api/me", headers=h).get_json()
+        assert me["active"]["group_id"] == gid and me["active"]["role"] == "admin"
+        # same defaults as the web flow
+        keys = {r["key"] for r in sql("SELECT key FROM settings WHERE group_id = %s", (gid,))}
+        assert {"group_name", "interest_rate", "hisa_unit_price", "jamii_amount"} <= keys
+        # a double tap gives the same group, not a second one
+        again = client.post("/api/auth/register-group", json=body)
+        assert again.status_code == 201 and again.get_json()["group_id"] == gid
+        assert sql("SELECT COUNT(*) AS c FROM groups WHERE name = %s", (body["group_name"],))[0]["c"] == 1
+        # and the leader can sign in with phone + password afterwards
+        assert login(client, "+255711000999", body["password"]).status_code == 200
+    finally:
+        g = sql("SELECT id FROM groups WHERE name = %s", (body["group_name"],))
+        for row in g:
+            for t in ("subscriptions", "settings", "members"):
+                sql(f"DELETE FROM {t} WHERE group_id = %s", (row["id"],))
+            sql("DELETE FROM groups WHERE id = %s", (row["id"],))

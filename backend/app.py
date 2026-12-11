@@ -76,6 +76,8 @@ init_statement_routes(app)
 init_money_out_push(app)
 from password_login import init_password_login
 init_password_login(app)
+from password_login import init_group_signup
+init_group_signup(app, lambda db, name, admin_id: create_new_group(db, name, admin_id), lambda db, gid: generate_monthly_bill(db, gid))
 init_subscription_routes(app, lambda db, gid: get_group_subscription_status(db, gid), lambda n: subscription_amount(n))
 
 # Create upload folder
